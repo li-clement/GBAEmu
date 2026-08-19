@@ -44,12 +44,7 @@ make test
 ./run_game.sh
 ```
 
-启动时模拟器会优先寻找：
-
-- `rom/Castlevania - Aria of Sorrow (USA).gba`
-- `rom/` 目录中的第一个 `.gba` 文件
-
-运行后可通过菜单栏的 `File -> Open ROM...` 切换 ROM。
+运行后可通过菜单栏的 `File -> Open ROM...` 选择并加载 ROM。ROM 文件应放在 `rom/` 目录中。
 
 可选 BIOS 路径：
 
@@ -57,6 +52,10 @@ make test
 - `rom/bios.bin`
 
 BIOS 文件必须为 16 KiB。没有有效 BIOS 时，模拟器使用当前的 HLE 启动路径。存档会与 ROM 放在同一目录，使用同名 `.sav` 文件。
+
+## 运行截图
+
+![模拟器运行截图](screenshots/screenshot-2026-04-25.png)
 
 ## 键盘控制
 
