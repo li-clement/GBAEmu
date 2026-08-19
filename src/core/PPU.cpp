@@ -86,7 +86,7 @@ void PPU::renderScanline(int line, uint32_t *buffer) {
            (dispcnt & IO::DISPCNT_OBJ_ENABLE) ? 1 : 0);
   }
 
-  if (mode == 0 || mode == 1) {
+  if (mode == 0 || mode == 1 || mode == 2) {
     PixelData lineBuffer[240];
     for (int x = 0; x < 240; x++) {
       lineBuffer[x].color = backdrop;
@@ -103,7 +103,12 @@ void PPU::renderScanline(int line, uint32_t *buffer) {
                                                 IO::BG2CNT, IO::BG3CNT};
           uint16_t bgcnt = bus->read16(0x04000000 + BGCNT_OFFS[bg]);
           if ((bgcnt & 0x3) == p) { // BG priority is bits 0-1 of BGCNT
-            renderBackgroundLayer(line, lineBuffer, bg);
+            bool affine = (mode == 2 && bg >= 2) ||
+                          (mode == 1 && bg == 2);
+            if (affine)
+              renderAffineBackgroundLayer(line, lineBuffer, bg);
+            else if (mode != 2)
+              renderBackgroundLayer(line, lineBuffer, bg);
           }
         }
       }
@@ -177,11 +182,86 @@ void PPU::renderScanline(int line, uint32_t *buffer) {
     }
   }
 
-  // Sprites on top (when OBJ enabled)
-  // This block is now handled inside the mode 0/1 check for proper compositing
-  // if (dispcnt & IO::DISPCNT_OBJ_ENABLE) {
-  //   renderSprites(line, buffer);
-  // }
+  // Bitmap modes still allow OBJ pixels to participate in priority ordering.
+  if (mode >= 3 && mode <= 5 &&
+      (dispcnt & IO::DISPCNT_OBJ_ENABLE)) {
+    renderBitmapObjects(line, buffer, 0);
+  }
+}
+
+void PPU::renderAffineBackgroundLayer(int line, PixelData *lineBuffer,
+                                      int bgIndex) {
+  const uint32_t base = 0x04000000;
+  const uint8_t *vram = bus->getVRAMPointer();
+  const uint8_t *pal = bus->getPalettePointer();
+  const uint32_t bgcntOffset = bgIndex == 2 ? IO::BG2CNT : IO::BG3CNT;
+  const uint32_t paOffset = bgIndex == 2 ? IO::BG2PA : IO::BG3PA;
+  const uint32_t pbOffset = bgIndex == 2 ? IO::BG2PB : IO::BG3PB;
+  const uint32_t pcOffset = bgIndex == 2 ? IO::BG2PC : IO::BG3PC;
+  const uint32_t pdOffset = bgIndex == 2 ? IO::BG2PD : IO::BG3PD;
+  const uint32_t refXOffset = bgIndex == 2 ? IO::BG2X_L : IO::BG3X_L;
+  const uint32_t refYOffset = bgIndex == 2 ? IO::BG2Y_L : IO::BG3Y_L;
+  const uint16_t bgcnt = bus->read16(base + bgcntOffset);
+  const int sizeCode = (bgcnt >> 14) & 3;
+  const int size = 16 << sizeCode;
+  const uint32_t mapOffset = ((bgcnt >> 8) & 0x1F) * 2048;
+  const uint32_t tileBase = ((bgcnt >> 2) & 3) * 16384;
+  const bool wrap = (bgcnt & 0x2000) != 0;
+  const int32_t pa = static_cast<int16_t>(bus->read16(base + paOffset));
+  const int32_t pb = static_cast<int16_t>(bus->read16(base + pbOffset));
+  const int32_t pc = static_cast<int16_t>(bus->read16(base + pcOffset));
+  const int32_t pd = static_cast<int16_t>(bus->read16(base + pdOffset));
+  const int32_t refX = static_cast<int32_t>(bus->read32(base + refXOffset));
+  const int32_t refY = static_cast<int32_t>(bus->read32(base + refYOffset));
+
+  for (int x = 0; x < 240; ++x) {
+    const int32_t texXFixed = refX + pa * x + pb * line;
+    const int32_t texYFixed = refY + pc * x + pd * line;
+    int texX = texXFixed >> 8;
+    int texY = texYFixed >> 8;
+    if (wrap) {
+      texX = ((texX % size) + size) % size;
+      texY = ((texY % size) + size) % size;
+    } else if (texX < 0 || texX >= size || texY < 0 || texY >= size) {
+      continue;
+    }
+
+    const int tileX = texX >> 3;
+    const int tileY = texY >> 3;
+    const uint32_t mapIndex = mapOffset + tileY * (size >> 3) + tileX;
+    const uint8_t tile = vram[mapIndex];
+    const uint8_t index = vram[tileBase + static_cast<uint32_t>(tile) * 64 +
+                                (texY & 7) * 8 + (texX & 7)];
+    if (index == 0)
+      continue;
+
+    const uint16_t color15 = static_cast<uint16_t>(pal[index * 2]) |
+                             (static_cast<uint16_t>(pal[index * 2 + 1]) << 8);
+    const uint8_t r = expand5to8(color15 & 0x1F);
+    const uint8_t g = expand5to8((color15 >> 5) & 0x1F);
+    const uint8_t b = expand5to8((color15 >> 10) & 0x1F);
+    const uint32_t color = (0xFFu << 24) | (b << 16) | (g << 8) | r;
+    const uint8_t priority = bgcnt & 3;
+    if (lineBuffer[x].priority > priority) {
+      lineBuffer[x].color = color;
+      lineBuffer[x].priority = priority;
+      lineBuffer[x].isSprite = false;
+    }
+  }
+}
+
+void PPU::renderBitmapObjects(int line, uint32_t *buffer, int bgPriority) {
+  PixelData lineBuffer[240];
+  for (int x = 0; x < 240; ++x) {
+    lineBuffer[x].color = buffer[x];
+    lineBuffer[x].priority = static_cast<uint8_t>(bgPriority);
+    lineBuffer[x].isSprite = false;
+  }
+  renderSprites(line, lineBuffer);
+  for (int x = 0; x < 240; ++x) {
+    if (lineBuffer[x].isSprite)
+      buffer[x] = lineBuffer[x].color;
+  }
 }
 
 void PPU::renderBackgroundLayer(int line, PixelData *lineBuffer, int bgIndex) {
@@ -320,24 +400,27 @@ void PPU::renderSprites(int line, PixelData *lineBuffer) {
     uint16_t attr2 = *reinterpret_cast<const uint16_t*>(&oam[oamOffset + 4]);
 
     int y = attr0 & 0xFF;
-    // int mode = (attr0 >> 8) & 0x3; // 0=Normal, 1=Semi-transparent,
-    // 2=ObjWindow, 3=Invalid int gfxMode = (attr0 >> 10) & 0x3; // 0=Normal,
-    // 1=Alpha, 2=Window int mosaic = (attr0 >> 12) & 1;
+    int affineMode = (attr0 >> 8) & 0x3;
+    int gfxMode = (attr0 >> 10) & 0x3;
+    if (affineMode == 3 || gfxMode == 3)
+      continue;
     int colorMode = (attr0 >> 13) & 1; // 0=4bpp, 1=8bpp
     int shape = (attr0 >> 14) & 0x3;   // 0=Square, 1=Horizontal, 2=Vertical
 
+    // OBJ coordinates are 8-bit/9-bit and wrap around the screen origin.
+    if (y >= 160)
+      y -= 256;
+
     int x = attr1 & 0x1FF;
+    if (x >= 240)
+      x -= 512;
     int horizontalFlip = (attr1 >> 12) & 1;
     int verticalFlip = (attr1 >> 13) & 1;
     int size = (attr1 >> 14) & 0x3;
 
     int tileIndex = attr2 & 0x3FF;
-    // int priority = (attr2 >> 10) & 0x3;
+    int priority = (attr2 >> 10) & 0x3;
     int paletteBank = (attr2 >> 12) & 0xF;
-
-    // Handle Y Wrapping (0-255)
-    if (y > 160)
-      y -= 256;
 
     // Determine Width/Height based on Shape & Size
     int width = 8, height = 8;
@@ -401,7 +484,8 @@ void PPU::renderSprites(int line, PixelData *lineBuffer) {
           uint8_t byte = vram[pixelOffset];
           index = (lx & 1) ? ((byte >> 4) & 0xF) : (byte & 0xF);
         } else { // 8bpp
-          uint32_t pixelOffset = vramOffsetBase + (currentTileIndex * 32) + (ly * 8) + lx;
+          uint32_t pixelOffset = vramOffsetBase + (currentTileIndex * 32) +
+                                 (ly * 8) + lx;
           index = vram[pixelOffset];
         }
 
@@ -413,7 +497,6 @@ void PPU::renderSprites(int line, PixelData *lineBuffer) {
           uint8_t r = expand5to8(color15 & 0x1F);
           uint8_t g = expand5to8((color15 >> 5) & 0x1F);
           uint8_t b = expand5to8((color15 >> 10) & 0x1F);
-          int priority = (attr2 >> 10) & 0x3;
           uint32_t finalColor = (0xFF << 24) | (b << 16) | (g << 8) | r;
 
           // Only draw if current pixel is empty or we have higher priority

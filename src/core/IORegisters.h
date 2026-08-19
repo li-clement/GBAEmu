@@ -25,6 +25,24 @@ const uint32_t BG2VOFS = 0x01A;
 const uint32_t BG3HOFS = 0x01C;
 const uint32_t BG3VOFS = 0x01E;
 
+// Affine background parameters
+const uint32_t BG2PA = 0x020;
+const uint32_t BG2PB = 0x022;
+const uint32_t BG2PC = 0x024;
+const uint32_t BG2PD = 0x026;
+const uint32_t BG2X_L = 0x028;
+const uint32_t BG2X_H = 0x02A;
+const uint32_t BG2Y_L = 0x02C;
+const uint32_t BG2Y_H = 0x02E;
+const uint32_t BG3PA = 0x030;
+const uint32_t BG3PB = 0x032;
+const uint32_t BG3PC = 0x034;
+const uint32_t BG3PD = 0x036;
+const uint32_t BG3X_L = 0x038;
+const uint32_t BG3X_H = 0x03A;
+const uint32_t BG3Y_L = 0x03C;
+const uint32_t BG3Y_H = 0x03E;
+
 // Constants for Bit Manipulation
 const uint16_t DISPCNT_MODE_MASK = 0x7;
 const uint16_t DISPCNT_BG0_ENABLE = 0x0100;

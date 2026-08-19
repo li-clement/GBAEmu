@@ -25,6 +25,8 @@ private:
   };
 
   void renderBackgroundLayer(int line, PixelData *lineBuffer, int bgIndex);
+  void renderAffineBackgroundLayer(int line, PixelData *lineBuffer, int bgIndex);
+  void renderBitmapObjects(int line, uint32_t *buffer, int bgPriority);
   void renderSprites(int line, PixelData *lineBuffer);
 };
 

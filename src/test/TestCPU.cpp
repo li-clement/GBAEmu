@@ -2,6 +2,7 @@
 #include "../core/Backup.h"
 #include "../core/Bus.h"
 #include "../core/CPU.h"
+#include "../core/PPU.h"
 #include <cassert>
 #include <cstdio>
 #include <fstream>
@@ -124,6 +125,47 @@ void testAPURegistersAndRouting() {
   expect(apu.getBuffer().empty(), "APU reset must clear buffered samples");
 }
 
+void testPPUAffineAndBitmap() {
+  auto bus = std::make_shared<Bus>();
+  PPU ppu(bus);
+  std::vector<uint32_t> line(240, 0);
+
+  // Mode 2, BG2 identity affine transform, 256x256 8bpp map.
+  bus->write16(0x04000000, 0x0402);
+  bus->write16(0x0400000C, 0x0000);
+  bus->write16(0x04000020, 0x0100);
+  bus->write16(0x04000022, 0x0000);
+  bus->write16(0x04000024, 0x0000);
+  bus->write16(0x04000026, 0x0100);
+  bus->write32(0x04000028, 0);
+  bus->write32(0x0400002C, 0);
+  bus->write8(0x06000000, 1); // tile 0, first map entry
+  bus->write8(0x06000000 + 64, 1); // tile pixel (0,0)
+  bus->write16(0x05000002, 0x001F);
+  ppu.renderScanline(0, line.data());
+  expect(line[0] == 0xFF0000FF,
+         "Mode 2 identity affine BG2 should sample tile pixel 0");
+
+  // Mode 4 must treat palette index 0 as an ordinary bitmap color.
+  bus->write16(0x04000000, 0x0004);
+  bus->write8(0x06000000, 0);
+  bus->write16(0x05000000, 0x03E0);
+  ppu.renderScanline(0, line.data());
+  expect(line[0] == 0xFF00FF00,
+         "Mode 4 palette index 0 should be rendered");
+
+  // Bitmap modes must still composite OBJ pixels above the bitmap backdrop.
+  bus->write16(0x04000000, 0x1004);
+  bus->write8(0x06010000, 1); // OBJ tile 0, pixel (0,0)
+  bus->write16(0x05000202, 0x001F); // OBJ palette index 1: red
+  bus->write16(0x07000000, 0x0000); // Y=0, normal OBJ
+  bus->write16(0x07000002, 0x0000); // X=0, 8x8 square
+  bus->write16(0x07000004, 0x0000); // tile 0, priority 0
+  ppu.renderScanline(0, line.data());
+  expect(line[0] == 0xFF0000FF,
+         "Bitmap mode should composite a visible OBJ pixel");
+}
+
 void testBackupPersistence() {
   const char *path = "/tmp/gbaemu-backup-test.sav";
   Core::Backup backup(Core::Backup::Type::SRAM);
@@ -191,6 +233,7 @@ void testLZ77() {
 int main() {
   testARMDataProcessing();
   testThumbDataProcessing();
+  testPPUAffineAndBitmap();
   testAPURegistersAndRouting();
   testBackupPersistence();
   testLZ77();
