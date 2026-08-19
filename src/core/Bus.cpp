@@ -4,8 +4,35 @@
 #include "CPU.h"
 #include "Debugger.h"
 #include "GBA.h"
+#include <cstring>
 
 namespace Core {
+
+namespace {
+uint16_t load16LE(const uint8_t *ptr) {
+  return static_cast<uint16_t>(ptr[0]) |
+         (static_cast<uint16_t>(ptr[1]) << 8);
+}
+
+uint32_t load32LE(const uint8_t *ptr) {
+  return static_cast<uint32_t>(ptr[0]) |
+         (static_cast<uint32_t>(ptr[1]) << 8) |
+         (static_cast<uint32_t>(ptr[2]) << 16) |
+         (static_cast<uint32_t>(ptr[3]) << 24);
+}
+
+void store16LE(uint8_t *ptr, uint16_t value) {
+  ptr[0] = static_cast<uint8_t>(value);
+  ptr[1] = static_cast<uint8_t>(value >> 8);
+}
+
+void store32LE(uint8_t *ptr, uint32_t value) {
+  ptr[0] = static_cast<uint8_t>(value);
+  ptr[1] = static_cast<uint8_t>(value >> 8);
+  ptr[2] = static_cast<uint8_t>(value >> 16);
+  ptr[3] = static_cast<uint8_t>(value >> 24);
+}
+}
 
 Bus::Bus() {
   bios.resize(16 * 1024);
@@ -112,20 +139,20 @@ uint16_t Bus::read16(uint32_t addr) {
     switch (page) {
     case 0x00:
       if (addr < 0x4000)
-        return *(uint16_t *)&ptr[addr & ~1];
+        return load16LE(&ptr[addr & ~1]);
       return 0; // BIOS 越界
     case 0x02:
-      return *(uint16_t *)&ptr[addr & 0x3FFFE];
+      return load16LE(&ptr[addr & 0x3FFFE]);
     case 0x03:
-      return *(uint16_t *)&ptr[addr & 0x7FFE];
+      return load16LE(&ptr[addr & 0x7FFE]);
     case 0x04:
       return read8(addr) | (read8(addr + 1) << 8); // IO 需要副作用处理
     case 0x05:
-      return *(uint16_t *)&ptr[(addr - 0x05000000) & 0x3FE];
+      return load16LE(&ptr[(addr - 0x05000000) & 0x3FE]);
     case 0x06:
-      return *(uint16_t *)&ptr[(addr - 0x06000000) % 0x18000];
+      return load16LE(&ptr[(addr - 0x06000000) % 0x18000]);
     case 0x07:
-      return *(uint16_t *)&ptr[(addr - 0x07000000) & 0x3FE];
+      return load16LE(&ptr[(addr - 0x07000000) & 0x3FE]);
     case 0x08:
     case 0x09:
     case 0x0A:
@@ -140,7 +167,7 @@ uint16_t Bus::read16(uint32_t addr) {
         return backup->eepromRead();
       }
       if (offset < rom.size() - 1)
-        return *(uint16_t *)&ptr[offset & ~1];
+        return load16LE(&ptr[offset & ~1]);
       return 0;
     }
     case 0x0E: {
@@ -167,20 +194,20 @@ uint32_t Bus::read32(uint32_t addr) {
     switch (page) {
     case 0x00:
       if (addr < 0x4000)
-        return *(uint32_t *)&ptr[addr & ~3];
+        return load32LE(&ptr[addr & ~3]);
       return 0; // BIOS 越界
     case 0x02:
-      return *(uint32_t *)&ptr[addr & 0x3FFFC];
+      return load32LE(&ptr[addr & 0x3FFFC]);
     case 0x03:
-      return *(uint32_t *)&ptr[addr & 0x7FFC]; // 32KB IWRAM
+      return load32LE(&ptr[addr & 0x7FFC]); // 32KB IWRAM
     case 0x04:
       return read16(addr) | (read16(addr + 2) << 16); // IO 需要副作用
     case 0x05:
-      return *(uint32_t *)&ptr[(addr - 0x05000000) & 0x3FC];
+      return load32LE(&ptr[(addr - 0x05000000) & 0x3FC]);
     case 0x06:
-      return *(uint32_t *)&ptr[(addr - 0x06000000) % 0x18000];
+      return load32LE(&ptr[(addr - 0x06000000) % 0x18000]);
     case 0x07:
-      return *(uint32_t *)&ptr[(addr - 0x07000000) & 0x3FC];
+      return load32LE(&ptr[(addr - 0x07000000) & 0x3FC]);
     case 0x08:
     case 0x09:
     case 0x0A:
@@ -189,7 +216,7 @@ uint32_t Bus::read32(uint32_t addr) {
     case 0x0D: {
       uint32_t offset = addr & 0x01FFFFFF;
       if (offset < rom.size() - 3)
-        return *(uint32_t *)&ptr[offset & ~3];
+        return load32LE(&ptr[offset & ~3]);
       return 0;
     }
     case 0x0E: {
@@ -210,10 +237,6 @@ uint32_t Bus::read32(uint32_t addr) {
 }
 
 void Bus::write8(uint32_t addr, uint8_t value) {
-  if ((addr & ~3) == 0x03007FFC) {
-    printf("BUS WRITE8 addr:%08X val:%02X PC:%08X\n", addr, value, gba ? gba->getCPU().getPC() : 0);
-    fflush(stdout);
-  }
   // BIOS 区域写保护：加载真实 BIOS 后或 lockBIOSVectorTable 后整个区域只读
   // vectorTableWritable_=true 时允许写入（供 HLE handler 安装）
   if (addr < 0x00004000) {
@@ -260,10 +283,6 @@ void Bus::write8(uint32_t addr, uint8_t value) {
 }
 
 void Bus::write16(uint32_t addr, uint16_t value) {
-  if ((addr & ~3) == 0x03007FFC) {
-    printf("BUS WRITE16 addr:%08X val:%04X PC:%08X\n", addr, value, gba ? gba->getCPU().getPC() : 0);
-    fflush(stdout);
-  }
   // Write to IO
   if ((addr >> 24) == 0x04) {
     uint32_t offset = addr & 0x3FF;
@@ -275,36 +294,36 @@ void Bus::write16(uint32_t addr, uint16_t value) {
     }
     if (offset == 0x202) {
       // REG_IF is acknowledge-by-writing-1
-      uint16_t currentIF = *(uint16_t *)&io_regs[0x202];
-      *(uint16_t *)&io_regs[0x202] = currentIF & ~value;
+      uint16_t currentIF = load16LE(&io_regs[0x202]);
+      store16LE(&io_regs[0x202], currentIF & ~value);
     } else {
-      *(uint16_t *)&io_regs[offset] = value;
+      store16LE(&io_regs[offset], value);
     }
     return;
   }
   // 快速路径：IWRAM
   if ((addr >> 24) == 0x03) {
-    *(uint16_t *)&wram_chip[addr & 0x7FFE] = value;
+    store16LE(&wram_chip[addr & 0x7FFE], value);
     return;
   }
   // 快速路径：EWRAM
   if ((addr >> 24) == 0x02) {
-    *(uint16_t *)&wram_board[addr & 0x3FFFE] = value;
+    store16LE(&wram_board[addr & 0x3FFFE], value);
     return;
   }
   // Palette (0x05)
   if ((addr >> 24) == 0x05) {
-    *(uint16_t *)&palette[(addr - 0x05000000) & 0x3FE] = value;
+    store16LE(&palette[(addr - 0x05000000) & 0x3FE], value);
     return;
   }
   // VRAM (0x06)
   if ((addr >> 24) == 0x06) {
-    *(uint16_t *)&vram[(addr - 0x06000000) % 0x18000] = value;
+    store16LE(&vram[(addr - 0x06000000) % 0x18000], value);
     return;
   }
   // OAM (0x07)
   if ((addr >> 24) == 0x07) {
-    *(uint16_t *)&oam[(addr - 0x07000000) & 0x3FE] = value;
+    store16LE(&oam[(addr - 0x07000000) & 0x3FE], value);
     return;
   }
   write8(addr, value & 0xFF);
@@ -312,10 +331,6 @@ void Bus::write16(uint32_t addr, uint16_t value) {
 }
 
 void Bus::write32(uint32_t addr, uint32_t value) {
-  if ((addr & ~3) == 0x03007FFC) {
-    printf("BUS WRITE32 addr:%08X val:%08X PC:%08X\n", addr, value, gba ? gba->getCPU().getPC() : 0);
-    fflush(stdout);
-  }
   // IO Registers
   if ((addr >> 24) == 0x04) {
     uint32_t offset = addr & 0x3FF;
@@ -326,7 +341,7 @@ void Bus::write32(uint32_t addr, uint32_t value) {
     }
     // DMA SAD/DAD 等 32 位寄存器直接写（不含 CNT_H 等需要副作用的地址）
     if (offset >= 0xB0 && offset <= 0xDF && (offset & 3) != 0xA) {
-      *(uint32_t *)&io_regs[offset] = value;
+      store32LE(&io_regs[offset], value);
       if (gba) gba->setDMADirty(); // Added this line
       return;
     }
@@ -337,27 +352,27 @@ void Bus::write32(uint32_t addr, uint32_t value) {
   }
   // 快速路径：IWRAM
   if ((addr >> 24) == 0x03) {
-    *(uint32_t *)&wram_chip[addr & 0x7FFC] = value;
+    store32LE(&wram_chip[addr & 0x7FFC], value);
     return;
   }
   // 快速路径：EWRAM
   if ((addr >> 24) == 0x02) {
-    *(uint32_t *)&wram_board[addr & 0x3FFFC] = value;
+    store32LE(&wram_board[addr & 0x3FFFC], value);
     return;
   }
   // Palette (0x05)
   if ((addr >> 24) == 0x05) {
-    *(uint32_t *)&palette[(addr - 0x05000000) & 0x3FC] = value;
+    store32LE(&palette[(addr - 0x05000000) & 0x3FC], value);
     return;
   }
   // VRAM (0x06)
   if ((addr >> 24) == 0x06) {
-    *(uint32_t *)&vram[(addr - 0x06000000) % 0x18000] = value;
+    store32LE(&vram[(addr - 0x06000000) % 0x18000], value);
     return;
   }
   // OAM (0x07)
   if ((addr >> 24) == 0x07) {
-    *(uint32_t *)&oam[(addr - 0x07000000) & 0x3FC] = value;
+    store32LE(&oam[(addr - 0x07000000) & 0x3FC], value);
     return;
   }
   write16(addr, value & 0xFFFF);
@@ -374,8 +389,8 @@ void Bus::setKeyInput(uint16_t value) {
 }
 
 void Bus::requestInterrupt(uint16_t flag) {
-  uint16_t currentIF = *(uint16_t *)&io_regs[0x202];
-  *(uint16_t *)&io_regs[0x202] = currentIF | flag;
+  uint16_t currentIF = load16LE(&io_regs[0x202]);
+  store16LE(&io_regs[0x202], currentIF | flag);
 }
 
 // setAPU moved to header inline

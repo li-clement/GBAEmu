@@ -31,8 +31,9 @@ public:
   void getSamples(int16_t *left, int16_t *right);
 
 private:
-  float sampleBucket;                           // Accumulator for downsampling
-  static constexpr int CYCLES_PER_SAMPLE = 380; // 16.78MHz / 44100Hz ~= 380.49
+  uint64_t sampleAccumulator = 0;
+  static constexpr uint32_t CPU_CLOCK_HZ = 16'777'216;
+  static constexpr uint32_t SAMPLE_RATE_HZ = 44'100;
   // Basic Register State
   uint16_t sound1cnt_l;
   uint16_t sound1cnt_h;

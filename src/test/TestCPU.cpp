@@ -1,11 +1,26 @@
+#include "../core/APU.h"
+#include "../core/Backup.h"
 #include "../core/Bus.h"
 #include "../core/CPU.h"
 #include <cassert>
+#include <cstdio>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <vector>
 
 using namespace Core;
+
+namespace {
+int failures = 0;
+
+void expect(bool condition, const char *message) {
+  if (!condition) {
+    std::cerr << "FAIL: " << message << std::endl;
+    ++failures;
+  }
+}
+}
 
 void testARMDataProcessing() {
   std::cout << "Testing ARM Data Processing..." << std::endl;
@@ -41,8 +56,8 @@ void testARMDataProcessing() {
   // Execute 4 (ADD)
   cpu->step();
 
-  assert(cpu->getRegister(0) == 42);
-  assert(cpu->getRegister(1) == 52);
+  expect(cpu->getRegister(0) == 42, "ARM MOV should set R0 to 42");
+  expect(cpu->getRegister(1) == 52, "ARM ADD should set R1 to 52");
 
   std::cout << "ARM Data Processing Passed!" << std::endl;
 }
@@ -74,9 +89,55 @@ void testThumbDataProcessing() {
   cpu->step(); // MOV
   cpu->step(); // ADD
 
-  assert(cpu->getRegister(0) == 15);
+  expect(cpu->getRegister(0) == 15, "Thumb MOVS/ADDS should set R0 to 15");
 
   std::cout << "Thumb Data Processing Passed!" << std::endl;
+}
+
+void testAPURegistersAndRouting() {
+  APU apu;
+  constexpr uint32_t base = 0x04000000;
+
+  apu.write16(base + 0x060, 0x1234);
+  apu.write8(base + 0x061, 0xAB);
+  expect(apu.read16(base + 0x060) == 0xAB34,
+         "APU byte writes must preserve the other register byte");
+  expect(apu.read8(base + 0x061) == 0xAB,
+         "APU byte reads must return the selected register byte");
+
+  apu.write32(base + 0x0A0, 0x01020304);
+  expect(apu.fifoA_count() == 4, "FIFO A must accept four bytes per word write");
+  apu.onTimerOverflow(0);
+  expect(apu.fifoA_count() == 4,
+         "disabled DirectSound A must not consume FIFO samples");
+
+  apu.write16(base + 0x082, 0x0300);
+  apu.onTimerOverflow(0);
+  expect(apu.fifoA_count() == 3,
+         "enabled DirectSound A must consume one FIFO sample per timer overflow");
+
+  apu.write16(base + 0x084, 0x0080);
+  apu.write16(base + 0x064, 0x8000);
+  apu.step(16'777'216);
+  expect(!apu.getBuffer().empty(), "APU must emit samples after one CPU second");
+  apu.reset();
+  expect(apu.getBuffer().empty(), "APU reset must clear buffered samples");
+}
+
+void testBackupPersistence() {
+  const char *path = "/tmp/gbaemu-backup-test.sav";
+  Core::Backup backup(Core::Backup::Type::SRAM);
+  std::ofstream shortFile(path, std::ios::binary);
+  shortFile.put(static_cast<char>(0x12));
+  shortFile.close();
+  expect(!backup.loadFromFile(path), "short save files must be rejected");
+
+  backup.write8(0, 0x5A);
+  expect(backup.saveToFile(path), "valid save files must be written");
+  Core::Backup loaded(Core::Backup::Type::SRAM);
+  expect(loaded.loadFromFile(path), "valid save files must be loaded");
+  expect(loaded.read8(0) == 0x5A, "loaded save data must be preserved");
+  std::remove(path);
 }
 
 void testLZ77() {
@@ -121,21 +182,22 @@ void testLZ77() {
     if (val != 0x41) {
       std::cerr << "LZ77 Mismatch at " << i << ": " << (int)val << std::endl;
     }
-    assert(val == 0x41);
+    expect(val == 0x41, "LZ77 output should contain the expected byte");
   }
 
   std::cout << "LZ77 Decompression Passed!" << std::endl;
 }
 
 int main() {
-  try {
-    testARMDataProcessing();
-    testThumbDataProcessing();
-    testLZ77();
-    std::cout << "All Tests Passed!" << std::endl;
-  } catch (const std::exception &e) {
-    std::cerr << "Test Failed: " << e.what() << std::endl;
+  testARMDataProcessing();
+  testThumbDataProcessing();
+  testAPURegistersAndRouting();
+  testBackupPersistence();
+  testLZ77();
+  if (failures != 0) {
+    std::cerr << failures << " test assertion(s) failed" << std::endl;
     return 1;
   }
+  std::cout << "All Tests Passed!" << std::endl;
   return 0;
 }

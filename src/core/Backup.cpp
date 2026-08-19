@@ -254,14 +254,14 @@ uint16_t Backup::eepromRead() {
 
   if (eepromState_ == EepromState::ReadData) {
     if (eepromBitsLeft_ > 0) {
-      // 从高位到低位逐位输出
-      int bitIndex = eepromBitsLeft_ - 1;
-      uint16_t bit = (eepromBuffer_ >> bitIndex) & 1;
-      eepromBitsLeft_--;
+      // EEPROM reads begin with four dummy zero bits, followed by 64 data bits.
+      uint16_t bit = 0;
+      if (eepromBitsLeft_ <= 64)
+        bit = static_cast<uint16_t>((eepromBuffer_ >> (eepromBitsLeft_ - 1)) & 1);
+      --eepromBitsLeft_;
 
-      if (eepromBitsLeft_ == 0) {
+      if (eepromBitsLeft_ == 0)
         eepromState_ = EepromState::Idle;
-      }
       return bit;
     }
     eepromState_ = EepromState::Idle;
@@ -373,18 +373,21 @@ bool Backup::loadFromFile(const std::string &path) {
 
   // 获取文件大小
   file.seekg(0, std::ios::end);
-  size_t fileSize = file.tellg();
+  std::streampos end = file.tellg();
+  if (end <= 0)
+    return false;
+  size_t fileSize = static_cast<size_t>(end);
   file.seekg(0, std::ios::beg);
 
-  if (fileSize == 0)
+  if (fileSize != data_.size())
     return false;
 
-  // 读取数据（取文件大小和缓冲区大小的较小值）
-  size_t readSize = std::min(fileSize, data_.size());
-  file.read(reinterpret_cast<char *>(data_.data()), readSize);
+  file.read(reinterpret_cast<char *>(data_.data()), data_.size());
+  if (!file || file.gcount() != static_cast<std::streamsize>(data_.size()))
+    return false;
   file.close();
 
-  printf("Backup: 已加载存档 %s (%zu 字节)\n", path.c_str(), readSize);
+  printf("Backup: 已加载存档 %s (%zu 字节)\n", path.c_str(), data_.size());
   dirty_ = false;
   return true;
 }
@@ -400,7 +403,14 @@ bool Backup::saveToFile(const std::string &path) const {
   }
 
   file.write(reinterpret_cast<const char *>(data_.data()), data_.size());
+  if (!file)
+    return false;
+  file.flush();
+  if (!file)
+    return false;
   file.close();
+  if (!file)
+    return false;
 
   printf("Backup: 已保存存档 %s (%zu 字节)\n", path.c_str(), data_.size());
   return true;

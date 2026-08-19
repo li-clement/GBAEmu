@@ -49,11 +49,13 @@ public:
 
   // Fast direct IO access for performance hot paths
   inline uint16_t readIO16Direct(uint16_t offset) const {
-    return *(uint16_t*)(&io_regs[offset]);
+    return static_cast<uint16_t>(io_regs[offset]) |
+           (static_cast<uint16_t>(io_regs[offset + 1]) << 8);
   }
   
   inline void writeIO16Direct(uint16_t offset, uint16_t value) {
-    *(uint16_t*)(&io_regs[offset]) = value;
+    io_regs[offset] = static_cast<uint8_t>(value);
+    io_regs[offset + 1] = static_cast<uint8_t>(value >> 8);
   }
 
   // 存档后端

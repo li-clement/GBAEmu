@@ -20,22 +20,24 @@ void APU::reset() {
   fifoB.reset();
 
   square1.enabled = false;
-  square1.lengthCounter = 0;
+  square1.envelopeStep = 0;
   square1.envelopeVolume = 0;
   square1.frequency = 0;
   square1.timer = 0;
   square1.duty = 0;
   square1.dutyStep = 0;
 
-  sampleBucket = 0;
+  sampleAccumulator = 0;
+  outputBuffer.clear();
   outputBuffer.reserve(2048); // Pre-allocate for a frame
 }
 
 void APU::step(int cycles) {
-  // Downsample to 44.1kHz
-  sampleBucket += cycles;
-  while (sampleBucket >= CYCLES_PER_SAMPLE) {
-    sampleBucket -= CYCLES_PER_SAMPLE;
+  // Downsample from the 16.777216 MHz CPU clock to 44.1 kHz using a
+  // fixed-point accumulator, avoiding the long-term drift of integer periods.
+  sampleAccumulator += static_cast<uint32_t>(cycles) * SAMPLE_RATE_HZ;
+  while (sampleAccumulator >= CPU_CLOCK_HZ) {
+    sampleAccumulator -= CPU_CLOCK_HZ;
 
     int16_t l, r;
     getSamples(&l, &r);
@@ -46,26 +48,23 @@ void APU::step(int cycles) {
   if (!square1.enabled)
     return;
 
-  // Simple Square Wave Generation Logic
-  // Timer counts down at CPU rate (16.78MHz)
-  // Frequency formula: Rate = 131072 / (2048 - X)
-  // Period in cycles = 16777216 / Rate = 128 * (2048 - X)
-
+  // Channel 1 frequency is 131072 / (2048 - X).  At the GBA CPU clock
+  // this means 128 * (2048 - X) CPU cycles per duty step.
+  const int period = std::max(1, (2048 - square1.frequency) * 128);
   square1.timer -= cycles;
-  if (square1.timer <= 0) {
-    // Reload
-    square1.timer += (2048 - square1.frequency) *
-                     4; // *4 for 4 cycles per tick approximation?
-    // Actually formula is Period = (2048 - n) * 32?
-    // GBA Audio clock is 16MHz.
-    // Let's use a simpler counter for now.
-    // 2048-X is the period in "GB cycles".
-
+  while (square1.timer <= 0) {
+    square1.timer += period;
     square1.dutyStep = (square1.dutyStep + 1) % 8;
   }
 }
 
 void APU::getSamples(int16_t *left, int16_t *right) {
+  if ((soundcnt_x & 0x0080) == 0) {
+    *left = 0;
+    *right = 0;
+    return;
+  }
+
   int16_t sample = 0;
 
   if (square1.enabled) {
@@ -139,16 +138,39 @@ void APU::getSamples(int16_t *left, int16_t *right) {
 }
 
 uint8_t APU::read8(uint32_t addr) {
-  return 0; // TODO
+  const uint16_t value = read16(addr & ~1u);
+  return (addr & 1u) ? static_cast<uint8_t>(value >> 8)
+                     : static_cast<uint8_t>(value);
 }
 
 void APU::write8(uint32_t addr, uint8_t value) {
-  // Handle 8-bit writes. Usually GBA uses 16-bit or 32-bit for audio regs.
-  // implementation for byte-level access if needed.
+  const uint32_t aligned = addr & ~1u;
+  uint16_t current = read16(aligned);
+  if (addr & 1u)
+    current = static_cast<uint16_t>((current & 0x00FFu) | (value << 8));
+  else
+    current = static_cast<uint16_t>((current & 0xFF00u) | value);
+  write16(aligned, current);
 }
 
 uint16_t APU::read16(uint32_t addr) {
-  return 0; // TODO
+  const uint32_t offset = addr - 0x04000000;
+  switch (offset & ~1u) {
+  case IO::SOUND1CNT_L:
+    return sound1cnt_l;
+  case IO::SOUND1CNT_H:
+    return sound1cnt_h;
+  case IO::SOUND1CNT_X:
+    return static_cast<uint16_t>(sound1cnt_x | (square1.enabled ? 0x8000 : 0));
+  case IO::SOUNDCNT_L:
+    return soundcnt_l;
+  case IO::SOUNDCNT_H:
+    return soundcnt_h;
+  case IO::SOUNDCNT_X:
+    return soundcnt_x;
+  default:
+    return 0;
+  }
 }
 
 void APU::write16(uint32_t addr, uint16_t value) {
@@ -168,7 +190,7 @@ void APU::write16(uint32_t addr, uint16_t value) {
     square1.frequency = value & 0x7FF;
     if (value & 0x8000) { // Initial
       square1.enabled = true;
-      square1.timer = (2048 - square1.frequency) * 4;
+      square1.timer = std::max(1, (2048 - square1.frequency) * 128);
       square1.dutyStep = 0;
       // Reload envelope, etc.
     }
@@ -205,10 +227,10 @@ void APU::onTimerOverflow(int timerId) {
   int dmaATimer = (soundcnt_h >> 10) & 1; // Bit 10
   int dmaBTimer = (soundcnt_h >> 14) & 1; // Bit 14
 
-  if (timerId == dmaATimer) {
+  if (timerId == dmaATimer && (soundcnt_h & 0x0300)) {
     fifoA.pop();
   }
-  if (timerId == dmaBTimer) {
+  if (timerId == dmaBTimer && (soundcnt_h & 0x3000)) {
     fifoB.pop();
   }
 }

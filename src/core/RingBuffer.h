@@ -3,14 +3,22 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace Core {
 
 template <typename T> class RingBuffer {
+  static_assert(std::is_trivially_copyable_v<T>,
+                "RingBuffer requires trivially copyable elements");
+
 public:
   explicit RingBuffer(size_t capacity)
-      : capacity_(capacity), buffer_(capacity) {}
+      : capacity_(capacity), buffer_(capacity) {
+    if (capacity == 0)
+      throw std::invalid_argument("RingBuffer capacity must be non-zero");
+  }
 
   // 尝试批量写入，返回实际写入的数据个数
   size_t push(const T *data, size_t count) {

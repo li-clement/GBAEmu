@@ -55,10 +55,6 @@ void GBA::reset() {
     printf("GBAEmu: RESET - HLE BOOT ACTIVATED. PC=0x08000000\n");
     printf("ROM Header: %08X %08X %08X %08X\n", bus->read32(0x08000000),
            bus->read32(0x08000004), bus->read32(0x08000008),
-           bus->read32(0x0800000C)); // Fix read32 static? No method is not
-                                     // static. bus->read32 is correct.
-    printf("ROM Header: %08X %08X %08X %08X\n", bus->read32(0x08000000),
-           bus->read32(0x08000004), bus->read32(0x08000008),
            bus->read32(0x0800000C));
   } else {
     if (hasBIOS)

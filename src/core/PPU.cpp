@@ -58,11 +58,15 @@ PPU::PPU(std::shared_ptr<Bus> bus) : bus(bus) {}
 PPU::~PPU() {}
 
 void PPU::renderScanline(int line, uint32_t *buffer) {
+  if (!buffer || line < 0 || line >= 160)
+    return;
+
   const uint8_t* pal = bus->getPalettePointer();
   const uint8_t* vram = bus->getVRAMPointer();
 
   // Backdrop from first palette entry (0x05000000)
-  uint16_t backdrop15 = *reinterpret_cast<const uint16_t*>(&pal[0]);
+  uint16_t backdrop15 = static_cast<uint16_t>(pal[0]) |
+                        (static_cast<uint16_t>(pal[1]) << 8);
   uint8_t br = expand5to8(backdrop15 & 0x1F);
   uint8_t bg = expand5to8((backdrop15 >> 5) & 0x1F);
   uint8_t bb = expand5to8((backdrop15 >> 10) & 0x1F);
@@ -72,7 +76,7 @@ void PPU::renderScanline(int line, uint32_t *buffer) {
   uint16_t dispcnt = bus->read16(0x04000000 + IO::DISPCNT);
   int mode = dispcnt & IO::DISPCNT_MODE_MASK;
 
-  static int logCounter = 0;
+  static unsigned int logCounter = 0;
   if (line == 80 && logCounter++ % 60 == 0) {
     printf("PPU: Line 80 Mode=%d CNT=%04X BG0=%d BG1=%d BG2=%d BG3=%d OBJ=%d\n",
            mode, dispcnt, (dispcnt & IO::DISPCNT_BG0_ENABLE) ? 1 : 0,
@@ -142,10 +146,9 @@ void PPU::renderScanline(int line, uint32_t *buffer) {
     // We will stick to the scalar approach here for Mode 4.
     for (int x = 0; x < 240; x++) {
       uint8_t index = vram[lineOffset + x];
-      if (index == 0) {
-        // Transparent in Mode 4 typically shows BG color 0
-      } else {
-        uint16_t color15 = *reinterpret_cast<const uint16_t*>(&pal[index * 2]);
+      {
+        uint16_t color15 = static_cast<uint16_t>(pal[index * 2]) |
+                            (static_cast<uint16_t>(pal[index * 2 + 1]) << 8);
         uint8_t r = expand5to8(color15 & 0x1F);
         uint8_t g = expand5to8((color15 >> 5) & 0x1F);
         uint8_t b = expand5to8((color15 >> 10) & 0x1F);
@@ -156,9 +159,9 @@ void PPU::renderScanline(int line, uint32_t *buffer) {
     // Mode 5: 160x128 15-bit, two frames; we render 160-wide centered / scaled
     // later if needed
     uint32_t frameOffset = (dispcnt & 0x10) ? 0xA000 : 0x0000;
-    if (line < 128) {
-      uint32_t lineOffset = frameOffset + (line * 160 * 2);
-      int x = 0;
+    if (line >= 16 && line < 144) {
+      uint32_t lineOffset = frameOffset + ((line - 16) * 160 * 2);
+      int x = 40;
 #ifdef __ARM_NEON
       for (; x <= 160 - 8; x += 8) {
         expand5to8_neon_8pixels(reinterpret_cast<const uint16_t*>(&vram[lineOffset + x * 2]), &buffer[x]);
@@ -171,7 +174,6 @@ void PPU::renderScanline(int line, uint32_t *buffer) {
         uint8_t b = expand5to8((color15 >> 10) & 0x1F);
         buffer[x] = (0xFFu << 24) | (b << 16) | (g << 8) | r;
       }
-      // 160->240: leave right 80 pixels as black, or repeat; keep simple
     }
   }
 
