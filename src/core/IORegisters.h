@@ -43,6 +43,20 @@ const uint32_t BG3X_H = 0x03A;
 const uint32_t BG3Y_L = 0x03C;
 const uint32_t BG3Y_H = 0x03E;
 
+// 窗口与马赛克
+const uint32_t WIN0H = 0x040;
+const uint32_t WIN1H = 0x042;
+const uint32_t WIN0V = 0x044;
+const uint32_t WIN1V = 0x046;
+const uint32_t WININ = 0x048;
+const uint32_t WINOUT = 0x04A;
+const uint32_t MOSAIC = 0x04C;
+
+// 色彩特殊效果（Alpha 混合与亮度调整）
+const uint32_t BLDCNT = 0x050;
+const uint32_t BLDALPHA = 0x052;
+const uint32_t BLDY = 0x054;
+
 // Constants for Bit Manipulation
 const uint16_t DISPCNT_MODE_MASK = 0x7;
 const uint16_t DISPCNT_BG0_ENABLE = 0x0100;
@@ -84,10 +98,18 @@ const uint16_t KEY_L = 0x0200;
 const uint32_t SOUND1CNT_L = 0x060;
 const uint32_t SOUND1CNT_H = 0x062;
 const uint32_t SOUND1CNT_X = 0x064;
+const uint32_t SOUND2CNT_L = 0x068;
+const uint32_t SOUND2CNT_H = 0x06C;
+const uint32_t SOUND3CNT_L = 0x070;
+const uint32_t SOUND3CNT_H = 0x072;
+const uint32_t SOUND3CNT_X = 0x074;
+const uint32_t SOUND4CNT_L = 0x078;
+const uint32_t SOUND4CNT_H = 0x07C;
 const uint32_t SOUNDCNT_L = 0x080;
 const uint32_t SOUNDCNT_H = 0x082;
 const uint32_t SOUNDCNT_X = 0x084;
 const uint32_t SOUNDBIAS = 0x088;
+const uint32_t WAVE_RAM = 0x090;
 const uint32_t FIFO_A = 0x0A0;
 const uint32_t FIFO_B = 0x0A4;
 

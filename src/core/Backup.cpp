@@ -416,4 +416,41 @@ bool Backup::saveToFile(const std::string &path) const {
   return true;
 }
 
+void Backup::serialize(StateWriter &w) const {
+  uint32_t t = static_cast<uint32_t>(type_);
+  uint32_t sz = static_cast<uint32_t>(data_.size());
+  w.writePod(t);
+  w.writePod(sz);
+  w.writeBytes(data_.data(), data_.size());
+  w.writePod(flashState_);
+  w.writePod(flashBank_);
+  w.writePod(flashChipId_);
+  w.writePod(eepromState_);
+  w.writePod(eepromBuffer_);
+  w.writePod(eepromBitsRead_);
+  w.writePod(eepromBitsLeft_);
+  w.writePod(eepromAddress_);
+  w.writePod(eepromAddrBits_);
+}
+
+bool Backup::deserialize(StateReader &r) {
+  uint32_t t = 0;
+  uint32_t sz = 0;
+  if (!r.readPod(t) || !r.readPod(sz))
+    return false;
+  if (static_cast<Type>(t) != type_ || sz != data_.size())
+    return false;
+  if (!r.readBytes(data_.data(), data_.size()))
+    return false;
+  if (!r.readPod(flashState_) || !r.readPod(flashBank_) ||
+      !r.readPod(flashChipId_) || !r.readPod(eepromState_) ||
+      !r.readPod(eepromBuffer_) || !r.readPod(eepromBitsRead_) ||
+      !r.readPod(eepromBitsLeft_) || !r.readPod(eepromAddress_) ||
+      !r.readPod(eepromAddrBits_)) {
+    return false;
+  }
+  dirty_ = true; // 读档后标记卡带存档为脏，保证退出时能持久化最新进度
+  return r.ok();
+}
+
 } // namespace Core

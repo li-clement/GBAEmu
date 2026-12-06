@@ -1,5 +1,6 @@
 #pragma once
 
+#include "SaveState.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -39,6 +40,10 @@ public:
   Type getType() const { return type_; }
   bool isDirty() const { return dirty_; }
   void clearDirty() { dirty_ = false; }
+
+  // 即时存档序列化与反序列化（完整包含 SRAM/Flash/EEPROM 数据与状态机）
+  void serialize(StateWriter &w) const;
+  bool deserialize(StateReader &r);
 
 private:
   Type type_;

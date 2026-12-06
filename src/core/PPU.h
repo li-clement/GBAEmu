@@ -1,33 +1,170 @@
 #pragma once
 
 #include "Bus.h"
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
-#include <vector>
 
 namespace Core {
 
 class PPU {
 public:
+  // 2D 可分离卷积缩放滤波模式
+  enum class UpscaleFilter : uint8_t {
+    PixelSharp = 0, // 默认：锐利像素对齐核（整数倍零模糊零振铃，非整数倍 Sharp-Box）
+    LCDGrid = 1,    // 锐利像素 + GBA LCD 亚像素点阵微格
+    Lanczos3 = 2    // 6-tap Lanczos-3 柔和抗锯齿插值
+  };
+
+  // 每条扫描线的硬件寄存器快照（支持 HBlank 逐行特效与批处理仿射网格生成）
+  struct ScanlineState {
+    uint16_t dispcnt = 0;
+    uint16_t bldcnt = 0;
+    uint16_t bldalpha = 0;
+    uint16_t bldy = 0;
+    uint16_t bgcnt[4] = {};
+    uint16_t bghofs[4] = {};
+    uint16_t bgvofs[4] = {};
+    int16_t bg2pa = 0;
+    int16_t bg2pb = 0;
+    int16_t bg2pc = 0;
+    int16_t bg2pd = 0;
+    int16_t bg3pa = 0;
+    int16_t bg3pb = 0;
+    int16_t bg3pc = 0;
+    int16_t bg3pd = 0;
+    int32_t bg2x = 0;
+    int32_t bg2y = 0;
+    int32_t bg3x = 0;
+    int32_t bg3y = 0;
+  };
+
+  // GBA LCD 物理屏幕色彩校准 3x3 矩阵（每行系数和严格为 1.0，保持白点与黑点无偏色）
+  static constexpr float kGbaLcdColorMatrix[9] = {
+      0.82f, 0.12f, 0.06f,
+      0.04f, 0.78f, 0.18f,
+      0.06f, 0.14f, 0.80f,
+  };
+  static constexpr float kGbaLcdColorBias[3] = {0.0f, 0.0f, 0.0f};
+
   PPU(std::shared_ptr<Bus> bus);
   ~PPU();
 
-  // Render a single scanline (0-159)
+  // 渲染单条扫描线 (0-159)
   void renderScanline(int line, uint32_t *buffer);
 
-private:
-  std::shared_ptr<Bus> bus;
+  // 获取已捕获的扫描线寄存器快照
+  const ScanlineState &getScanlineState(int line) const;
 
-  struct PixelData {
-    uint32_t color = 0;
-    uint8_t priority = 4; // 0 (Highest) to 3 (Lowest), 4 is empty
-    bool isSprite = false;
+  // 批量生成多行仿射背景采样纹理坐标（bgIndex 为 2 或 3）
+  void generateAffineGridBatch(int bgIndex, int startLine, int lineCount,
+                               int32_t *outTexX, int32_t *outTexY) const;
+
+  // 对整帧 RGBA8888 图像原地应用 GBA LCD 色彩校准矩阵
+  void applyColorCorrectionFrame(uint32_t *rgbaFrame, int width, int height,
+                                 size_t pixelStride);
+
+  // 融合后处理：可选 GBA LCD 色彩校准 + 2D 可分离卷积高质量缩放
+  void postProcessAndUpscale(const uint32_t *src240x160, size_t srcPixelStride,
+                             uint32_t *dstRGBA, int dstW, int dstH,
+                             size_t dstPixelStride, bool applyLcdColor = false,
+                             UpscaleFilter filter = UpscaleFilter::PixelSharp);
+
+  // 预计算一维重采样权重矩阵
+  // transposeForRightMul = false: 输出 [dstLen x srcLen]（用于左侧垂直卷积矩阵 W_V）
+  // transposeForRightMul = true:  输出 [srcLen x dstLen]（用于右侧水平卷积矩阵 W_H）
+  static void buildPixelSharpWeights(int srcLen, int dstLen,
+                                     bool transposeForRightMul,
+                                     float *outMatrix);
+  static void buildLcdGridWeights(int srcLen, int dstLen,
+                                  bool transposeForRightMul,
+                                  float *outMatrix);
+  static void buildLanczos3Weights(int srcLen, int dstLen,
+                                   bool transposeForRightMul,
+                                   float *outMatrix);
+
+private:
+  // 128 字节对齐的可复用工作缓冲（确保兼容 AMX pair / Accelerate / NEON 访问对齐）
+  struct AlignedBuffer {
+    float *ptr = nullptr;
+    size_t capFloats = 0;
+
+    ~AlignedBuffer() { std::free(ptr); }
+
+    float *ensure(size_t count);
   };
 
-  void renderBackgroundLayer(int line, PixelData *lineBuffer, int bgIndex);
-  void renderAffineBackgroundLayer(int line, PixelData *lineBuffer, int bgIndex);
+  // 双层扫描线像素槽（记录最靠前 Top 与次靠前 Bottom 图层，用于硬件 Alpha/Brightness 混合）
+  struct LayeredScanline {
+    uint32_t topColor[240];
+    uint32_t botColor[240];
+    uint8_t topOrder[240];
+    uint8_t botOrder[240];
+    uint8_t topLayer[240];
+    uint8_t botLayer[240];
+    uint8_t topSemiObj[240];
+  };
+
+  std::shared_ptr<Bus> bus;
+
+  // 512 项调色板 RGBA8888 缓存（0..255: BG, 256..511: OBJ），配合 Bus::paletteDirty_ 按需刷新
+  alignas(64) uint32_t palCache32_[512];
+  void updatePaletteCache();
+
+  // 每条扫描线寄存器状态快照
+  ScanlineState scanlines_[160];
+
+  // 行级仿射坐标生成复用缓冲
+  alignas(64) int32_t affineTexX_[240];
+  alignas(64) int32_t affineTexY_[240];
+
+  // 帧级后处理与超分惰性缓存（仅在调用后处理/色彩矩阵时分配）
+  AlignedBuffer srcPlaneR_;
+  AlignedBuffer srcPlaneG_;
+  AlignedBuffer srcPlaneB_;
+  AlignedBuffer colorPlaneR_;
+  AlignedBuffer colorPlaneG_;
+  AlignedBuffer colorPlaneB_;
+  AlignedBuffer weightV_;
+  AlignedBuffer weightH_;
+  AlignedBuffer convScratch_;
+  AlignedBuffer dstPlaneR_;
+  AlignedBuffer dstPlaneG_;
+  AlignedBuffer dstPlaneB_;
+  int cachedDstW_ = 0;
+  int cachedDstH_ = 0;
+  UpscaleFilter cachedFilter_ = UpscaleFilter::PixelSharp;
+
+  void ensureSourcePlanes(size_t pixelCount);
+  void ensureScaleBuffers(int dstW, int dstH, UpscaleFilter filter);
+  static inline void pushLayeredPixel(LayeredScanline &ls, int x,
+                                      uint32_t color, uint8_t order,
+                                      uint8_t layerBit, uint8_t semiObj);
+
+  void renderBackgroundLayer(int line, uint32_t *buffer, uint8_t *prioBuf,
+                             int bgIndex, uint16_t bgcnt);
+  void renderAffineBackgroundLayer(int line, uint32_t *buffer, uint8_t *prioBuf,
+                                   int bgIndex, uint16_t bgcnt);
   void renderBitmapObjects(int line, uint32_t *buffer, int bgPriority);
-  void renderSprites(int line, PixelData *lineBuffer);
+  void renderSprites(int line, uint32_t *buffer, uint8_t *prioBuf,
+                     uint16_t dispcnt);
+
+  // 双层混合与硬件窗口裁剪辅助路径（在启用 BLDCNT / WIN0 / WIN1 / OBJWIN 或半透明 OBJ 时激活）
+  bool hasSemiTransparentObjOnLine(int line, uint16_t dispcnt) const;
+  void buildScanlineWindowMask(int line, uint16_t dispcnt,
+                                uint8_t *winMask) const;
+  void renderBackgroundLayerLayered(int line, LayeredScanline &ls, int bgIndex,
+                                    uint16_t bgcnt, const uint8_t *winMask);
+  void renderAffineBackgroundLayerLayered(int line, LayeredScanline &ls,
+                                          int bgIndex, uint16_t bgcnt,
+                                          const uint8_t *winMask);
+  void renderSpritesLayered(int line, LayeredScanline &ls, uint16_t dispcnt,
+                            bool limitBgPriority, int maxBgPriority,
+                            const uint8_t *winMask);
+  void resolveScanlineBlending(const LayeredScanline &ls, uint16_t bldcnt,
+                               uint16_t bldalpha, uint16_t bldy,
+                               const uint8_t *winMask, uint32_t *buffer) const;
 };
 
 } // namespace Core

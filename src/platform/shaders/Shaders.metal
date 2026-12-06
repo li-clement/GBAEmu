@@ -69,14 +69,13 @@ fragment float4 fragmentShader(VertexOut in [[ stage_in ]],
     half3 mx4 = max(max(half3(b), half3(d)), max(half3(f), half3(h)));
 
     // CAS sharpness：0 = 最大锐化，N = 降低 N 档
-    half sharp = 0.0h;
-    if (casScale > 0) sharp = exp2(-half(casScale));
+    half sharp = exp2(-half(casScale));
 
     // lobe 限制计算
     half hitMin = min(mn4.g, half(e.g)) / max(mx4.g * 4.0h, 1e-10h);
     half hitMax = (1.0h - max(mx4.g, half(e.g))) / max(mn4.g * 4.0h, 1e-10h);
     half lobe = max(-hitMin, hitMax);
-    lobe = clamp(lobe, -1.0h, 0.0h) * sharp;
+    lobe = clamp(lobe, -0.2h, 0.0h) * sharp;
     lobe *= half(nz);
 
     // 最终输出
@@ -85,6 +84,82 @@ fragment float4 fragmentShader(VertexOut in [[ stage_in ]],
     outRGB = clamp(outRGB, 0.0h, 1.0h);
 
     return float4(float3(outRGB), 1.0);
+}
+
+// 获取精灵尺寸查找结果（Metal 端辅助内联函数）
+inline int2 getObjBaseSize(int shape, int sizeType) {
+    if (shape == 0) {
+        if (sizeType == 1) return int2(16, 16);
+        if (sizeType == 2) return int2(32, 32);
+        if (sizeType == 3) return int2(64, 64);
+        return int2(8, 8);
+    } else if (shape == 1) {
+        if (sizeType == 0) return int2(16, 8);
+        if (sizeType == 1) return int2(32, 8);
+        if (sizeType == 2) return int2(32, 16);
+        return int2(64, 32);
+    } else {
+        if (sizeType == 0) return int2(8, 16);
+        if (sizeType == 1) return int2(8, 32);
+        if (sizeType == 2) return int2(16, 32);
+        return int2(32, 64);
+    }
+}
+
+// 统一计算精灵纹理局部坐标（支持普通 hFlip/vFlip 与 8.8 仿射旋转缩放），越界返回 false
+inline bool mapObjTexel(constant uint8_t *oam, uint16_t attr0, uint16_t attr1,
+                        int2 baseSize, int2 boxSize, int ox, int oy,
+                        int localX, int localY, thread int &outTexX, thread int &outTexY) {
+    (void)ox;
+    (void)oy;
+    int objMode = (attr0 >> 8) & 3;
+    bool isAffine = (objMode == 1 || objMode == 3);
+    if (!isAffine) {
+        int hFlip = (attr1 >> 12) & 1;
+        int vFlip = (attr1 >> 13) & 1;
+        outTexX = hFlip ? (baseSize.x - 1 - localX) : localX;
+        outTexY = vFlip ? (baseSize.y - 1 - localY) : localY;
+        return (outTexX >= 0 && outTexX < baseSize.x && outTexY >= 0 && outTexY < baseSize.y);
+    }
+    int affIdx = (attr1 >> 9) & 0x1F;
+    int32_t pa = *(constant int16_t*)(&oam[affIdx * 32 + 6]);
+    int32_t pb = *(constant int16_t*)(&oam[affIdx * 32 + 14]);
+    int32_t pc = *(constant int16_t*)(&oam[affIdx * 32 + 22]);
+    int32_t pd = *(constant int16_t*)(&oam[affIdx * 32 + 30]);
+    int dx = localX - (boxSize.x >> 1);
+    int dy = localY - (boxSize.y >> 1);
+    int32_t fx = pa * dx + pb * dy + (baseSize.x << 7);
+    int32_t fy = pc * dx + pd * dy + (baseSize.y << 7);
+    outTexX = fx >> 8;
+    outTexY = fy >> 8;
+    return (outTexX >= 0 && outTexX < baseSize.x && outTexY >= 0 && outTexY < baseSize.y);
+}
+
+inline uint8_t sampleObjTileIndex(constant uint8_t *vram, int tileIndex, int colorMode,
+                                  bool mapping1D, int baseWidth, int texX, int texY) {
+    int tx = texX >> 3;
+    int lx = texX & 7;
+    int ty = texY >> 3;
+    int ly = texY & 7;
+    int tileStride = colorMode ? 2 : 1;
+    int baseTile = (colorMode && !mapping1D) ? (tileIndex & ~1) : tileIndex;
+    int rowTileBase = mapping1D ? (ty * (baseWidth >> 3) * tileStride) : (ty * 32);
+    int curTile = (baseTile + rowTileBase + tx * tileStride) & 0x3FF;
+    uint32_t objVramBase = 0x10000;
+    if (colorMode == 0) {
+        uint8_t byteChunk = vram[objVramBase + (curTile * 32) + (ly * 4) + (lx >> 1)];
+        return (lx & 1) ? ((byteChunk >> 4) & 0xF) : (byteChunk & 0xF);
+    } else {
+        return vram[objVramBase + (curTile * 32) + (ly * 8) + lx];
+    }
+}
+
+inline bool hitWinAxis(int pos, uint16_t reg) {
+    int v1 = (reg >> 8) & 0xFF;
+    int v2 = reg & 0xFF;
+    if (v1 == v2) return false;
+    if (v1 < v2) return pos >= v1 && pos < v2;
+    return pos >= v1 || pos < v2;
 }
 
 // ======================================
@@ -104,6 +179,65 @@ kernel void ppg_compute_shader(texture2d<float, access::write> outTexture [[text
     // 获取全局显示控制寄存器
     uint16_t dispcnt = *(constant uint16_t*)(&io_regs[0x000]);
     int mode = dispcnt & 0x7;
+    bool mapping1D = (dispcnt & (1 << 6)) != 0;
+
+    // 计算当前像素的 6-bit GBA 硬件窗口可见性掩码（WIN0 > WIN1 > OBJWIN > WINOUT）
+    uint8_t winMask = 0x3F;
+    if ((dispcnt & 0xE000u) != 0) {
+        uint16_t winin = *(constant uint16_t*)(&io_regs[0x048]);
+        uint16_t winout = *(constant uint16_t*)(&io_regs[0x04A]);
+        winMask = uint8_t(winout & 0x3Fu);
+
+        // 先检查 OBJ Window（gfxMode == 2）
+        if ((dispcnt & 0x8000u) && (dispcnt & (1 << 12))) {
+            uint8_t objWinCtrl = uint8_t((winout >> 8) & 0x3Fu);
+            for (int i = 0; i < 128; i++) {
+                uint16_t attr0 = *(constant uint16_t*)(&oam[i * 8 + 0]);
+                int objMode = (attr0 >> 8) & 3;
+                int gfxMode = (attr0 >> 10) & 3;
+                if (objMode == 2 || gfxMode != 2) continue;
+                int shape = (attr0 >> 14) & 3;
+                if (shape == 3) continue;
+
+                uint16_t attr1 = *(constant uint16_t*)(&oam[i * 8 + 2]);
+                uint16_t attr2 = *(constant uint16_t*)(&oam[i * 8 + 4]);
+                int y = attr0 & 0xFF; if (y >= 160) y -= 256;
+                int x = attr1 & 0x1FF; if (x >= 256) x -= 512;
+
+                int2 baseSize = getObjBaseSize(shape, (attr1 >> 14) & 3);
+                int2 boxSize = (objMode == 3) ? (baseSize * 2) : baseSize;
+                int gx = int(gridPos.x), gy = int(gridPos.y);
+                if (gx < x || gx >= x + boxSize.x || gy < y || gy >= y + boxSize.y) continue;
+
+                int texX = 0, texY = 0;
+                if (!mapObjTexel(oam, attr0, attr1, baseSize, boxSize, x, y,
+                                 gx - x, gy - y, texX, texY)) {
+                    continue;
+                }
+                if (sampleObjTileIndex(vram, attr2 & 0x3FF, (attr0 >> 13) & 1,
+                                       mapping1D, baseSize.x, texX, texY) != 0) {
+                    winMask = objWinCtrl;
+                    break;
+                }
+            }
+        }
+        // WIN1 优先级高于 OBJ Window
+        if (dispcnt & 0x4000u) {
+            uint16_t win1h = *(constant uint16_t*)(&io_regs[0x042]);
+            uint16_t win1v = *(constant uint16_t*)(&io_regs[0x046]);
+            if (hitWinAxis(int(gridPos.x), win1h) && hitWinAxis(int(gridPos.y), win1v)) {
+                winMask = uint8_t((winin >> 8) & 0x3Fu);
+            }
+        }
+        // WIN0 优先级最高
+        if (dispcnt & 0x2000u) {
+            uint16_t win0h = *(constant uint16_t*)(&io_regs[0x040]);
+            uint16_t win0v = *(constant uint16_t*)(&io_regs[0x044]);
+            if (hitWinAxis(int(gridPos.x), win0h) && hitWinAxis(int(gridPos.y), win0v)) {
+                winMask = uint8_t(winin & 0x3Fu);
+            }
+        }
+    }
     
     // 第一图层打底色：调色板 [0]
     uint16_t backdrop15 = *(constant uint16_t*)(&pal[0]);
@@ -124,7 +258,7 @@ kernel void ppg_compute_shader(texture2d<float, access::write> outTexture [[text
             if (bg == 2) { enable = dispcnt & (1 << 10); isAffine = (mode > 0); }
             if (bg == 3 && mode != 1) { enable = dispcnt & (1 << 11); isAffine = (mode == 2); }
             
-            if (!enable) continue;
+            if (!enable || ((winMask & uint8_t(1u << bg)) == 0)) continue;
             
             uint16_t bgcnt = *(constant uint16_t*)(&io_regs[0x008 + bg * 2]);
             int prio = bgcnt & 3;
@@ -250,7 +384,7 @@ kernel void ppg_compute_shader(texture2d<float, access::write> outTexture [[text
     } 
     // ----- 【图层 2：Bitmap FrameBuffer Mode 3/4/5】 -----
     else if (mode == 3) {
-        if (dispcnt & (1 << 10)) { 
+        if ((dispcnt & (1 << 10)) && (winMask & 0x04u)) { 
             uint16_t bgcnt = *(constant uint16_t*)(&io_regs[0x00C]);
             int prio = bgcnt & 3;
             if (prio <= bestPrio) {
@@ -261,7 +395,7 @@ kernel void ppg_compute_shader(texture2d<float, access::write> outTexture [[text
             }
         }
     } else if (mode == 4) {
-        if (dispcnt & (1 << 10)) { 
+        if ((dispcnt & (1 << 10)) && (winMask & 0x04u)) { 
             uint16_t bgcnt = *(constant uint16_t*)(&io_regs[0x00C]);
             int prio = bgcnt & 3;
             if (prio <= bestPrio) {
@@ -276,7 +410,7 @@ kernel void ppg_compute_shader(texture2d<float, access::write> outTexture [[text
             }
         }
     } else if (mode == 5) {
-        if (dispcnt & (1 << 10)) {
+        if ((dispcnt & (1 << 10)) && (winMask & 0x04u)) {
             uint16_t bgcnt = *(constant uint16_t*)(&io_regs[0x00C]);
             int prio = bgcnt & 3;
             if (prio <= bestPrio) {
@@ -292,7 +426,7 @@ kernel void ppg_compute_shader(texture2d<float, access::write> outTexture [[text
     }
     
     // ----- 【图层 3：Sprites (OAM) 遮盖】 -----
-    if (dispcnt & (1 << 12)) { 
+    if ((dispcnt & (1 << 12)) && ((winMask & 0x10u) != 0)) {
         for (int i = 127; i >= 0; i--) {
             uint16_t attr0 = *(constant uint16_t*)(&oam[i * 8 + 0]);
             uint16_t attr1 = *(constant uint16_t*)(&oam[i * 8 + 2]);
@@ -301,89 +435,40 @@ kernel void ppg_compute_shader(texture2d<float, access::write> outTexture [[text
             int prio = (attr2 >> 10) & 3;
             if (prio > bestPrio) continue;
             
-            int doubleSizeOrDisable = (attr0 >> 9) & 1;
-            int rotScaleMode = (attr0 >> 8) & 1;
-            if (!rotScaleMode && doubleSizeOrDisable) continue;
+            int objMode = (attr0 >> 8) & 3;
+            int gfxMode = (attr0 >> 10) & 3;
+            // 跳过隐藏精灵（objMode == 2）与隐形 OBJ Window 遮罩（gfxMode >= 2）
+            if (objMode == 2 || gfxMode >= 2) continue;
+
+            int shape = (attr0 >> 14) & 3;
+            if (shape == 3) continue;
             
             int y = attr0 & 0xFF;
             if (y >= 160) y -= 256;
-            
-            int shape = (attr0 >> 14) & 3;
-            int colorMode = (attr0 >> 13) & 1;
-            
             int x = attr1 & 0x1FF;
             if (x >= 256) x -= 512;
+
+            int2 baseSize = getObjBaseSize(shape, (attr1 >> 14) & 3);
+            int2 boxSize = (objMode == 3) ? (baseSize * 2) : baseSize;
+            int gx = int(gridPos.x), gy = int(gridPos.y);
             
-            int sizeType = (attr1 >> 14) & 3;
-            int hFlip = (attr1 >> 12) & 1;
-            int vFlip = (attr1 >> 13) & 1;
-            
-            int width = 8, height = 8;
-            if (shape == 0) {
-                if (sizeType == 1) { width = 16; height = 16; }
-                else if (sizeType == 2) { width = 32; height = 32; }
-                else if (sizeType == 3) { width = 64; height = 64; }
-            } else if (shape == 1) { 
-                if (sizeType == 0) { width = 16; height = 8; }
-                else if (sizeType == 1) { width = 32; height = 8; }
-                else if (sizeType == 2) { width = 32; height = 16; }
-                else if (sizeType == 3) { width = 64; height = 32; }
-            } else if (shape == 2) { 
-                if (sizeType == 0) { width = 8; height = 16; }
-                else if (sizeType == 1) { width = 8; height = 32; }
-                else if (sizeType == 2) { width = 16; height = 32; }
-                else if (sizeType == 3) { width = 32; height = 64; }
-            }
-            
-            if (gridPos.x >= x && gridPos.x < x + width &&
-                gridPos.y >= y && gridPos.y < y + height) {
-                
-                int localX = gridPos.x - x;
-                int localY = gridPos.y - y;
-                if (hFlip) localX = width - 1 - localX;
-                if (vFlip) localY = height - 1 - localY;
-                
-                int tileX = localX / 8;
-                int tileY = localY / 8;
-                int pitch = width / 8; 
-                
-                bool mapping1D = dispcnt & (1 << 6);
-                int tileOffset = 0;
-                if (mapping1D) {
-                    int tileStride = colorMode ? 2 : 1;
-                    tileOffset = (tileY * pitch + tileX) * tileStride;
-                } else {
-                    tileOffset = tileY * 32 + tileX * (colorMode ? 2 : 1);
+            if (gx >= x && gx < x + boxSize.x &&
+                gy >= y && gy < y + boxSize.y) {
+                int texX = 0, texY = 0;
+                if (!mapObjTexel(oam, attr0, attr1, baseSize, boxSize, x, y,
+                                 gx - x, gy - y, texX, texY)) {
+                    continue;
                 }
-                
-                int baseTileIndex = attr2 & 0x3FF;
-                int tileIndex = baseTileIndex + tileOffset;
-                int paletteNum = (attr2 >> 12) & 0xF;
-                uint32_t objVramBase = 0x10000;
-                
-                int localTileX = localX % 8;
-                int localTileY = localY % 8;
-                uint8_t colorIndex = 0;
-                
-                if (colorMode == 0) {
-                    uint32_t dataOffset = objVramBase + (tileIndex * 32);
-                    uint8_t byteChunk = vram[dataOffset + (localTileY * 4) + (localTileX / 2)];
-                    colorIndex = (localTileX & 1) ? ((byteChunk >> 4) & 0xF) : (byteChunk & 0xF);
-                    if (colorIndex != 0 && prio <= bestPrio) {
-                        bestPrio = prio;
-                        uint32_t objPalBase = 0x200;
-                        uint16_t c15 = *(constant uint16_t*)(&pal[objPalBase + paletteNum * 32 + colorIndex * 2]);
-                        finalColor = expandColor5(c15);
-                    }
-                } else {
-                    uint32_t dataOffset = objVramBase + (tileIndex * 64); 
-                    colorIndex = vram[dataOffset + (localTileY * 8) + localTileX];
-                    if (colorIndex != 0 && prio <= bestPrio) {
-                        bestPrio = prio;
-                        uint32_t objPalBase = 0x200;
-                        uint16_t c15 = *(constant uint16_t*)(&pal[objPalBase + colorIndex * 2]);
-                        finalColor = expandColor5(c15);
-                    }
+                int colorMode = (attr0 >> 13) & 1;
+                uint8_t colorIndex = sampleObjTileIndex(
+                    vram, attr2 & 0x3FF, colorMode, mapping1D, baseSize.x, texX, texY);
+                if (colorIndex != 0 && prio <= bestPrio) {
+                    bestPrio = prio;
+                    uint32_t objPalBase = 0x200;
+                    uint16_t c15 = colorMode == 0
+                        ? *(constant uint16_t*)(&pal[objPalBase + ((attr2 >> 12) & 0xF) * 32 + colorIndex * 2])
+                        : *(constant uint16_t*)(&pal[objPalBase + colorIndex * 2]);
+                    finalColor = expandColor5(c15);
                 }
             }
         }

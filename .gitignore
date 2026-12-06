@@ -2,6 +2,7 @@
 build/
 bin/
 rom/
+bios/
 
 # Object files and libraries
 *.o
@@ -37,6 +38,9 @@ Thumbs.db
 compile_commands.json
 .cache/
 
-# ROM files (typically large binary files or copyrighted)
+# ROM, BIOS and Save files (typically large binary files or copyrighted)
 *.gba
 rom/*.gba
+*.sav
+*.gbastate
+*.gbastate.tmp

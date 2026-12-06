@@ -1,11 +1,16 @@
 #import "MetalView.h"
 #include "../core/APU.h"
+#include "../core/Accel/AccelBackend.h"
 #include "../core/GBA.h"
 #include "../core/IORegisters.h"
 #import <AudioToolbox/AudioToolbox.h>
 #import <MetalKit/MetalKit.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <deque>
+#include <mach/mach.h>
 #import <simd/simd.h>
 #include <thread>
 #include <vector>
@@ -23,14 +28,19 @@ typedef struct {
   id<MTLRenderPipelineState> _pipelineState;
 
   // Decoupled Buffering
-  std::vector<uint32_t> _cpuBuffer;
-  std::vector<uint32_t> _readyBuffer;
+  std::vector<uint32_t> _softNativeBuf;   // 240x160 软件逐扫描线缓冲
+  std::vector<uint32_t> _softUpscaledBuf; // 720x480 混合管线生产端缓冲
+  std::vector<uint32_t> _softReadyBuf;    // 720x480 混合管线待呈现缓冲
+  bool _readyFrameIsUpscaled;             // 当前待显示帧是否为混合 3x 超分帧
 
-  id<MTLTexture> _displayTexture; // Single GPU Texture
+  id<MTLTexture> _displayTexture;  // Metal Compute 输出纹理 (240x160)
+  id<MTLTexture> _upscaledTexture; // 混合 AMX-PPU 共享纹理 (720x480)
 
   // Threading
   dispatch_queue_t _emulationQueue;
+  dispatch_semaphore_t _frameRequestSem; // VSync 驱动单帧信号量
   std::atomic<bool> _running;
+  std::atomic<bool> _hasEverProducedFrame;
   bool _tearingDown;
 
   // Audio
@@ -46,11 +56,12 @@ typedef struct {
   BOOL _loadedRealROM; // YES = ROM from file (skip test scene), NO = dummy (run
                        // test scene)
 
-  NSLock *_displayLock; // Protects _readyBuffer access
-  NSLock *_coreLock;    // Protects _gba access
-  NSCondition *_audioCondition; // Replaces sleep for fine-grain sync
+  NSLock *_displayLock; // 保护待显示帧与缓冲交换
+  NSLock *_coreLock;    // 保护 GBA 核心状态
+  NSLock *_perfLock;    // 保护 1 秒滑动 FPS 时间戳队列
   id<MTLComputePipelineState> _computePipelineState;
-  id<MTLBuffer> _casScaleBuffer; // CAS sharpness scale param (buffer slot 1)
+  id<MTLBuffer> _casScaleBuffer; // CAS 锐化开关参数（默认 0=开启）
+  id<MTLBuffer> _casOffBuffer;   // CAS 关闭参数（16=跳过锐化）
   id<MTLBuffer> _vramBuffers[3];
   NSUInteger _vramBufferIndex;
   std::atomic<bool> _vramBufferInFlight[3];
@@ -58,6 +69,22 @@ typedef struct {
   id<MTLBuffer> _oamBuffer;
   id<MTLBuffer> _ioRegsBuffer;
   bool _newFrameReady;
+  std::vector<int16_t> _audioCopyBuffer;
+  std::atomic<uint16_t> _keyState; // 低有效：0=按下，1=抬起，默认 0x03FF
+
+  // 渲染模式与全硬件性能采样计数
+  std::atomic<NSInteger> _renderMode;
+  std::atomic<NSInteger> _upscaleFilterMode;
+  std::atomic<bool> _lcdColorEnabled;
+  std::atomic<uint64_t> _emuTimeNsAccum;
+  std::atomic<uint64_t> _emuFrameCountAccum;
+  std::atomic<uint64_t> _gpuTimeNsAccum;
+  std::atomic<uint64_t> _gpuFrameCountAccum;
+  std::chrono::steady_clock::time_point _lastPerfSampleTime;
+  std::chrono::steady_clock::time_point _lastPerfLogTime;
+  std::deque<std::chrono::steady_clock::time_point> _presentTimestamps;
+  Core::Accel::PerfStats _lastAccelStats;
+  bool _logPerfEnabled;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -69,31 +96,57 @@ typedef struct {
     }
 
     self.colorPixelFormat = MTLPixelFormatRGBA8Unorm;
+    self.paused = NO;
+    self.enableSetNeedsDisplay = NO;
     self.preferredFramesPerSecond = 60;
     self.delegate = self;
 
     _commandQueue = [self.device newCommandQueue];
 
     _coreLock = [[NSLock alloc] init];
-    _audioCondition = [[NSCondition alloc] init];
+    _perfLock = [[NSLock alloc] init];
+    _frameRequestSem = dispatch_semaphore_create(1); // 初值 1，立即预渲染首帧
+    _keyState.store(0x03FFu, std::memory_order_relaxed);
+    _renderMode.store(RenderPipelineModeAMXAuto, std::memory_order_relaxed);
+    _upscaleFilterMode.store(UpscaleFilterModePixelSharp,
+                             std::memory_order_relaxed);
+    _lcdColorEnabled.store(false, std::memory_order_relaxed);
+    _emuTimeNsAccum.store(0, std::memory_order_relaxed);
+    _emuFrameCountAccum.store(0, std::memory_order_relaxed);
+    _gpuTimeNsAccum.store(0, std::memory_order_relaxed);
+    _gpuFrameCountAccum.store(0, std::memory_order_relaxed);
+    _hasEverProducedFrame.store(false, std::memory_order_relaxed);
+    _lastPerfSampleTime = std::chrono::steady_clock::now();
+    _lastPerfLogTime = _lastPerfSampleTime;
+    _lastAccelStats = Core::Accel::getPerfStats();
+    const char *envLog = std::getenv("GBAEMU_LOG_PERF");
+    _logPerfEnabled = (envLog != nullptr && envLog[0] == '1');
+    _readyFrameIsUpscaled = true;
+
+    _softNativeBuf.assign(240u * 160u, 0);
+    _softUpscaledBuf.assign(720u * 480u, 0);
+    _softReadyBuf.assign(720u * 480u, 0);
 
     _gba = new Core::GBA();
 
     [self buildResources];
     [self buildPipeline];
 
-    // --- 从 rom 目录加载 BIOS 与 ROM ---
+    // --- 从 rom / bios 目录加载 BIOS 与 ROM ---
 
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *execPath = [[NSProcessInfo processInfo] arguments][0];
     NSString *projectRoot = [[execPath stringByDeletingLastPathComponent]
         stringByDeletingLastPathComponent];
+    NSString *cwd = [fm currentDirectoryPath];
     NSString *romDir = [projectRoot stringByAppendingPathComponent:@"rom"];
     // 若按可执行文件相对路径找不到 rom，则尝试当前工作目录下的 rom
-    if (![fm fileExistsAtPath:romDir]) {
-      NSString *cwd = [fm currentDirectoryPath];
-      if (cwd.length)
-        romDir = [cwd stringByAppendingPathComponent:@"rom"];
+    if (![fm fileExistsAtPath:romDir] && cwd.length) {
+      romDir = [cwd stringByAppendingPathComponent:@"rom"];
+    }
+    NSString *biosDir = [projectRoot stringByAppendingPathComponent:@"bios"];
+    if (![fm fileExistsAtPath:biosDir] && cwd.length) {
+      biosDir = [cwd stringByAppendingPathComponent:@"bios"];
     }
     NSString *romPath = [romDir stringByAppendingPathComponent:
                                     @"Castlevania - Aria of Sorrow (USA).gba"];
@@ -113,23 +166,31 @@ typedef struct {
     if (romFileData) {
       NSLog(@"Loaded ROM from: %@ (%lu bytes)", romPath,
             (unsigned long)romFileData.length);
-      // 优先加载 BIOS（16KB）：gba_bios.bin 或 bios.bin
+      // 优先从 bios 目录、其次从 rom 目录加载 16KB BIOS（gba_bios.bin 或 bios.bin）
+      NSArray<NSString *> *biosCandidates = @[
+        [biosDir stringByAppendingPathComponent:@"gba_bios.bin"],
+        [biosDir stringByAppendingPathComponent:@"bios.bin"],
+        [romDir stringByAppendingPathComponent:@"gba_bios.bin"],
+        [romDir stringByAppendingPathComponent:@"bios.bin"],
+      ];
       NSData *biosData = nil;
-      NSString *biosPath =
-          [romDir stringByAppendingPathComponent:@"gba_bios.bin"];
-      biosData = [NSData dataWithContentsOfFile:biosPath];
-      if (!biosData || biosData.length != 16384) {
-        biosPath = [romDir stringByAppendingPathComponent:@"bios.bin"];
-        biosData = [NSData dataWithContentsOfFile:biosPath];
+      NSString *biosPath = nil;
+      for (NSString *candidate in biosCandidates) {
+        NSData *candidateData = [NSData dataWithContentsOfFile:candidate];
+        if (candidateData && candidateData.length == 16384) {
+          biosData = candidateData;
+          biosPath = candidate;
+          break;
+        } else if (candidateData && candidateData.length > 0) {
+          NSLog(@"Skip BIOS %@: wrong size %lu (expected 16384)", candidate,
+                (unsigned long)candidateData.length);
+        }
       }
       if (biosData && biosData.length == 16384) {
         std::vector<uint8_t> biosVec(biosData.length);
         memcpy(biosVec.data(), biosData.bytes, biosData.length);
         _gba->loadBIOS(biosVec);
         NSLog(@"Loaded BIOS from: %@ (%lu bytes)", biosPath,
-              (unsigned long)biosData.length);
-      } else if (biosData.length && biosData.length != 16384) {
-        NSLog(@"Skip BIOS: wrong size %lu (expected 16384)",
               (unsigned long)biosData.length);
       }
       std::vector<uint8_t> romVec(romFileData.length);
@@ -232,9 +293,10 @@ typedef struct {
   _tearingDown = true;
   _running.store(false, std::memory_order_release);
 
-  [_audioCondition lock];
-  [_audioCondition broadcast];
-  [_audioCondition unlock];
+  // 立即唤醒正在等待 VSync 信号量的仿真线程，确保干净退出
+  if (_frameRequestSem) {
+    dispatch_semaphore_signal(_frameRequestSem);
+  }
 
   // The block keeps only a weak reference and exits after observing
   // _running=false. Wait for it before releasing resources it may access.
@@ -292,9 +354,6 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
   }
 
   [self->_audioLock unlock];
-  [_audioCondition lock];
-  [_audioCondition broadcast];
-  [_audioCondition unlock];
   if (_audioQueue) {
     OSStatus status = AudioQueueEnqueueBuffer(_audioQueue, buffer, 0, NULL);
     if (status != noErr)
@@ -325,8 +384,8 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
     return;
   }
 
-  // Create 3 buffers of ~20ms each (44100 * 0.02 * 4 bytes = ~3528 bytes)
-  int bufferSize = 4096;
+  // 创建 3 个各 ~11.6ms 的低延迟音频缓冲（2048 字节 = 1024 int16_t）
+  int bufferSize = 2048;
   for (int i = 0; i < 3; i++) {
     status = AudioQueueAllocateBuffer(_audioQueue, bufferSize, &_audioBuffers[i]);
     if (status != noErr) {
@@ -384,12 +443,26 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
 
   _displayTexture = [self.device newTextureWithDescriptor:textureDescriptor];
 
+  // 创建 720x480 混合 AMX-PPU 共享输出纹理（UMA 零拷贝直接呈现）
+  MTLTextureDescriptor *upscaledDesc = [MTLTextureDescriptor
+      texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                   width:720
+                                  height:480
+                               mipmapped:NO];
+  upscaledDesc.usage = MTLTextureUsageShaderRead;
+  upscaledDesc.storageMode = MTLStorageModeShared;
+  _upscaledTexture = [self.device newTextureWithDescriptor:upscaledDesc];
+
   // CAS scale buffer (0 = max sharp, N = N stops reduction, default 0)
   // buffer slot 1 matches fragment shader's buffer(1) binding
   uint casScale = 0;
   _casScaleBuffer = [self.device newBufferWithBytes:&casScale
                                             length:sizeof(uint)
                                            options:MTLResourceStorageModeShared];
+  uint casOff = 16;
+  _casOffBuffer = [self.device newBufferWithBytes:&casOff
+                                          length:sizeof(uint)
+                                         options:MTLResourceStorageModeShared];
 
   _emulationQueue =
       dispatch_queue_create("com.gbaemu.core", DISPATCH_QUEUE_SERIAL);
@@ -414,6 +487,12 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
   _gba->loadROM(data);
   _gba->reset();
   [_coreLock unlock];
+
+  if (_audioLock && _audioRingBuffer) {
+    [_audioLock lock];
+    _audioRingBuffer->clear();
+    [_audioLock unlock];
+  }
 }
 
 - (void)loadROM:(NSData *)romData fromPath:(NSString *)path {
@@ -434,6 +513,12 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
   _gba->loadSave();
   _gba->reset();
   [_coreLock unlock];
+
+  if (_audioLock && _audioRingBuffer) {
+    [_audioLock lock];
+    _audioRingBuffer->clear();
+    [_audioLock unlock];
+  }
 }
 
 - (void)saveSave {
@@ -442,6 +527,103 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
   [_coreLock lock];
   _gba->saveSave();
   [_coreLock unlock];
+}
+
+- (BOOL)saveStateToPath:(NSString *)path errorMessage:(NSString **)errorMsg {
+  if (_gba == nullptr || path.length == 0) {
+    if (errorMsg)
+      *errorMsg = @"模拟器尚未就绪或路径无效";
+    return NO;
+  }
+  std::string err;
+  [_coreLock lock];
+  bool ok = _gba->saveStateToFile([path UTF8String], &err);
+  [_coreLock unlock];
+  if (!ok && errorMsg) {
+    *errorMsg = [NSString stringWithUTF8String:err.c_str()];
+  }
+  return ok ? YES : NO;
+}
+
+- (BOOL)loadStateFromPath:(NSString *)path errorMessage:(NSString **)errorMsg {
+  if (_gba == nullptr || path.length == 0) {
+    if (errorMsg)
+      *errorMsg = @"模拟器尚未就绪或路径无效";
+    return NO;
+  }
+  std::string err;
+  [_coreLock lock];
+  bool ok = _gba->loadStateFromFile([path UTF8String], &err);
+  if (ok) {
+    _gba->getAPU().clearBuffer();
+  }
+  [_coreLock unlock];
+
+  if (ok && _audioLock && _audioRingBuffer) {
+    // 读档后清空音频环形缓冲，防止旧时间点残音串入
+    [_audioLock lock];
+    _audioRingBuffer->clear();
+    [_audioLock unlock];
+  }
+  if (!ok && errorMsg) {
+    *errorMsg = [NSString stringWithUTF8String:err.c_str()];
+  }
+  return ok ? YES : NO;
+}
+
+- (BOOL)saveStateToSlot:(NSInteger)slot errorMessage:(NSString **)errorMsg {
+  if (_gba == nullptr)
+    return NO;
+  std::string statePath;
+  [_coreLock lock];
+  statePath = _gba->deriveStatePath(static_cast<int>(slot));
+  [_coreLock unlock];
+  return [self saveStateToPath:[NSString stringWithUTF8String:statePath.c_str()]
+                  errorMessage:errorMsg];
+}
+
+- (BOOL)loadStateFromSlot:(NSInteger)slot errorMessage:(NSString **)errorMsg {
+  if (_gba == nullptr)
+    return NO;
+  std::string statePath;
+  [_coreLock lock];
+  statePath = _gba->deriveStatePath(static_cast<int>(slot));
+  [_coreLock unlock];
+  return [self
+      loadStateFromPath:[NSString stringWithUTF8String:statePath.c_str()]
+           errorMessage:errorMsg];
+}
+
+- (BOOL)hasStateInSlot:(NSInteger)slot {
+  if (_gba == nullptr)
+    return NO;
+  std::string statePath;
+  [_coreLock lock];
+  statePath = _gba->deriveStatePath(static_cast<int>(slot));
+  [_coreLock unlock];
+  NSString *nsPath = [NSString stringWithUTF8String:statePath.c_str()];
+  return [[NSFileManager defaultManager] fileExistsAtPath:nsPath];
+}
+
+- (NSString *)slotStatusTitle:(NSInteger)slot {
+  if (_gba == nullptr) {
+    return [NSString stringWithFormat:@"槽位 %ld  [空]", (long)slot];
+  }
+  std::string statePath;
+  [_coreLock lock];
+  statePath = _gba->deriveStatePath(static_cast<int>(slot));
+  [_coreLock unlock];
+  NSString *nsPath = [NSString stringWithUTF8String:statePath.c_str()];
+  NSDictionary *attrs =
+      [[NSFileManager defaultManager] attributesOfItemAtPath:nsPath error:nil];
+  NSDate *modDate = attrs[NSFileModificationDate];
+  if (modDate) {
+    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+    [fmt setDateFormat:@"HH:mm:ss"];
+    return [NSString stringWithFormat:@"槽位 %ld  [已存 %@]", (long)slot,
+                                      [fmt stringFromDate:modDate]];
+  }
+  return [NSString stringWithFormat:@"槽位 %ld  [空]", (long)slot];
 }
 
 - (void)buildPipeline {
@@ -513,6 +695,153 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
   }
 }
 
+- (void)setRenderPipelineMode:(RenderPipelineMode)mode {
+  _renderMode.store(mode, std::memory_order_release);
+}
+
+- (RenderPipelineMode)renderPipelineMode {
+  return static_cast<RenderPipelineMode>(
+      _renderMode.load(std::memory_order_acquire));
+}
+
+- (void)setUpscaleFilterMode:(UpscaleFilterMode)filter {
+  _upscaleFilterMode.store(filter, std::memory_order_release);
+}
+
+- (UpscaleFilterMode)upscaleFilterMode {
+  return static_cast<UpscaleFilterMode>(
+      _upscaleFilterMode.load(std::memory_order_acquire));
+}
+
+- (void)setLcdColorCorrectionEnabled:(BOOL)enabled {
+  _lcdColorEnabled.store(enabled ? true : false, std::memory_order_release);
+}
+
+- (BOOL)lcdColorCorrectionEnabled {
+  return _lcdColorEnabled.load(std::memory_order_acquire) ? YES : NO;
+}
+
+- (EmulatorPerfSnapshot)samplePerformanceSnapshot {
+  EmulatorPerfSnapshot snap{};
+  const auto now = std::chrono::steady_clock::now();
+  const double dtSec = std::max(
+      1e-3, std::chrono::duration<double>(now - _lastPerfSampleTime).count());
+  _lastPerfSampleTime = now;
+
+  // 基于 1.0 秒滑动时间戳窗口计算真实呈现 FPS，消除短窗口整帧量化跳变
+  double slidingFps = 0.0;
+  [_perfLock lock];
+  while (!_presentTimestamps.empty() &&
+         std::chrono::duration<double>(now - _presentTimestamps.front())
+                 .count() > 1.0) {
+    _presentTimestamps.pop_front();
+  }
+  const size_t tsCount = _presentTimestamps.size();
+  if (tsCount >= 2) {
+    const double spanSec = std::chrono::duration<double>(
+                               _presentTimestamps.back() -
+                               _presentTimestamps.front())
+                               .count();
+    if (spanSec >= 0.05) {
+      slidingFps = static_cast<double>(tsCount - 1) / spanSec;
+    }
+  }
+  [_perfLock unlock];
+
+  const uint64_t emuNs =
+      _emuTimeNsAccum.exchange(0, std::memory_order_relaxed);
+  const uint64_t emuFrames =
+      _emuFrameCountAccum.exchange(0, std::memory_order_relaxed);
+  const uint64_t gpuNs =
+      _gpuTimeNsAccum.exchange(0, std::memory_order_relaxed);
+  const uint64_t gpuFrames =
+      _gpuFrameCountAccum.exchange(0, std::memory_order_relaxed);
+
+  const Core::Accel::PerfStats curStats = Core::Accel::getPerfStats();
+  const uint64_t dAmxNs =
+      (curStats.amxTimeNs >= _lastAccelStats.amxTimeNs)
+          ? (curStats.amxTimeNs - _lastAccelStats.amxTimeNs)
+          : 0;
+  const uint64_t dNeonNs =
+      (curStats.neonTimeNs >= _lastAccelStats.neonTimeNs)
+          ? (curStats.neonTimeNs - _lastAccelStats.neonTimeNs)
+          : 0;
+  _lastAccelStats = curStats;
+
+  const double dtNs = dtSec * 1e9;
+  const uint64_t refFrames = (emuFrames > 0) ? emuFrames : gpuFrames;
+
+  snap.fps = slidingFps;
+  snap.emuFrameMs =
+      (emuFrames > 0) ? (static_cast<double>(emuNs) / (emuFrames * 1e6)) : 0.0;
+  snap.gpuFrameMs =
+      (gpuFrames > 0) ? (static_cast<double>(gpuNs) / (gpuFrames * 1e6)) : 0.0;
+  snap.gpuDutyPct =
+      std::clamp((static_cast<double>(gpuNs) / dtNs) * 100.0, 0.0, 100.0);
+  snap.amxFrameMs =
+      (refFrames > 0) ? (static_cast<double>(dAmxNs) / (refFrames * 1e6)) : 0.0;
+  snap.amxDutyPct =
+      std::clamp((static_cast<double>(dAmxNs) / dtNs) * 100.0, 0.0, 100.0);
+  snap.neonFrameMs =
+      (refFrames > 0) ? (static_cast<double>(dNeonNs) / (refFrames * 1e6)) : 0.0;
+  snap.neonDutyPct =
+      std::clamp((static_cast<double>(dNeonNs) / dtNs) * 100.0, 0.0, 100.0);
+
+  // 通过 Mach 内核接口采集当前进程真实 CPU 占用率与物理驻留内存 RSS
+  task_t selfTask = mach_task_self();
+  mach_task_basic_info_data_t taskInfo{};
+  mach_msg_type_number_t taskCount = MACH_TASK_BASIC_INFO_COUNT;
+  if (task_info(selfTask, MACH_TASK_BASIC_INFO,
+                reinterpret_cast<task_info_t>(&taskInfo),
+                &taskCount) == KERN_SUCCESS) {
+    snap.memoryMB =
+        static_cast<double>(taskInfo.resident_size) / (1024.0 * 1024.0);
+  }
+
+  thread_act_array_t threadList = nullptr;
+  mach_msg_type_number_t threadCount = 0;
+  if (task_threads(selfTask, &threadList, &threadCount) == KERN_SUCCESS) {
+    double totalCpuPct = 0.0;
+    for (mach_msg_type_number_t i = 0; i < threadCount; ++i) {
+      thread_basic_info_data_t tInfo{};
+      mach_msg_type_number_t tInfoCount = THREAD_BASIC_INFO_COUNT;
+      if (thread_info(threadList[i], THREAD_BASIC_INFO,
+                      reinterpret_cast<thread_info_t>(&tInfo),
+                      &tInfoCount) == KERN_SUCCESS) {
+        if ((tInfo.flags & TH_FLAGS_IDLE) == 0) {
+          totalCpuPct +=
+              (static_cast<double>(tInfo.cpu_usage) / TH_USAGE_SCALE) * 100.0;
+        }
+      }
+      mach_port_deallocate(selfTask, threadList[i]);
+    }
+    vm_deallocate(selfTask, reinterpret_cast<vm_address_t>(threadList),
+                  threadCount * sizeof(thread_t));
+    snap.cpuProcessPct = totalCpuPct;
+  }
+
+  snap.mode = [self renderPipelineMode];
+  snap.filterMode = [self upscaleFilterMode];
+  snap.lcdColorEnabled = [self lcdColorCorrectionEnabled];
+
+  if (_logPerfEnabled &&
+      std::chrono::duration<double>(now - _lastPerfLogTime).count() >= 0.95) {
+    _lastPerfLogTime = now;
+    size_t audioFill = 0;
+    if (_audioLock && _audioRingBuffer) {
+      [_audioLock lock];
+      audioFill = _audioRingBuffer->size();
+      [_audioLock unlock];
+    }
+    std::printf("[PERF] FPS=%.1f | CPU=%.1f%% (%.2fms) | GPU=%.1f%% (%.2fms) | "
+                "AMX=%.1f%% (%.2fms) | NEON=%.1f%% | MEM=%.0fMB | AudioBuf=%zu\n",
+                snap.fps, snap.cpuProcessPct, snap.emuFrameMs, snap.gpuDutyPct,
+                snap.gpuFrameMs, snap.amxDutyPct, snap.amxFrameMs,
+                snap.neonDutyPct, snap.memoryMB, audioFill);
+  }
+  return snap;
+}
+
 - (void)startEmulationLoop {
   __weak MetalView *weakSelf = self;
   dispatch_async(_emulationQueue, ^{
@@ -523,42 +852,112 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
             !strongSelf->_gba)
           break;
 
-        // Run Emulation (Produces 1 frame)
-        // 只在 stepFrame 期间持锁，之后立即释放让渲染线程可以 memcpy VRAM
+        // VSync 驱动单帧节拍：每次仅在收到上一帧被渲染线程取走的信号后才推进下一帧
+        while (strongSelf->_running.load(std::memory_order_acquire)) {
+          if (dispatch_semaphore_wait(
+                  strongSelf->_frameRequestSem,
+                  dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) == 0) {
+            break;
+          }
+        }
+        if (!strongSelf->_running.load(std::memory_order_acquire) ||
+            !strongSelf->_gba) {
+          break;
+        }
+
+        // 非阻塞采样音频 RingBuffer 水位，计算 APU 动态微调比例（DRC）
+        size_t curAudioFill = 0;
+        [strongSelf->_audioLock lock];
+        curAudioFill = strongSelf->_audioRingBuffer->size();
+        [strongSelf->_audioLock unlock];
+
+        // 基线 1.00456 (= 60.0 / 59.7275) 精确抵消 GBA 59.73Hz 到 60Hz VSync 差，反馈项稳定锁定水位
+        constexpr double kTargetFill = 3072.0;
+        constexpr size_t kMaxAudioFill = 10240;
+        const double err =
+            (static_cast<double>(curAudioFill) - kTargetFill) / 4096.0;
+        const double rateRatio =
+            std::clamp(1.00456 + err * 0.008, 0.990, 1.012);
+
+        const RenderPipelineMode mode = static_cast<RenderPipelineMode>(
+            strongSelf->_renderMode.load(std::memory_order_acquire));
+        const UpscaleFilterMode filterMode = static_cast<UpscaleFilterMode>(
+            strongSelf->_upscaleFilterMode.load(std::memory_order_acquire));
+        const bool lcdOn =
+            strongSelf->_lcdColorEnabled.load(std::memory_order_acquire);
+        const bool useHybridSoftware = (mode != RenderPipelineModeMetalGPU);
+
+        const auto emuT0 = std::chrono::steady_clock::now();
+
+        // 只在仿真与后处理期间持锁，之后立即释放让渲染线程可以读取共享状态
         [strongSelf->_coreLock lock];
-        strongSelf->_gba->stepFrame(nullptr, 1024);
+        uint16_t currentKeys =
+            strongSelf->_keyState.load(std::memory_order_acquire);
+        strongSelf->_gba->getBus().setKeyInput(currentKeys);
+        strongSelf->_gba->getAPU().setDynamicRateRatio(rateRatio);
+
+        if (useHybridSoftware) {
+          Core::Accel::Backend targetBackend = Core::Accel::Backend::Auto;
+          if (mode == RenderPipelineModeAMXDirect)
+            targetBackend = Core::Accel::Backend::AMXDirect;
+          else if (mode == RenderPipelineModeNEON)
+            targetBackend = Core::Accel::Backend::NEON;
+          Core::Accel::setActiveBackend(targetBackend);
+
+          Core::PPU::UpscaleFilter ppuFilter =
+              Core::PPU::UpscaleFilter::PixelSharp;
+          if (filterMode == UpscaleFilterModeLCDGrid)
+            ppuFilter = Core::PPU::UpscaleFilter::LCDGrid;
+          else if (filterMode == UpscaleFilterModeLanczos3)
+            ppuFilter = Core::PPU::UpscaleFilter::Lanczos3;
+
+          strongSelf->_gba->stepFrame(strongSelf->_softNativeBuf.data(),
+                                      240 * 4);
+          strongSelf->_gba->getPPU().postProcessAndUpscale(
+              strongSelf->_softNativeBuf.data(), 240,
+              strongSelf->_softUpscaledBuf.data(), 720, 480, 720, lcdOn,
+              ppuFilter);
+        } else {
+          // Metal GPU 模式下仅 APU 走 NEON，AMX 保持真实空闲
+          Core::Accel::setActiveBackend(Core::Accel::Backend::NEON);
+          strongSelf->_gba->stepFrame(nullptr, 1024);
+        }
 
         // 快速拷贝 audio 数据出来，然后立刻释放 coreLock
         auto &audioOut = strongSelf->_gba->getAPU().getBuffer();
-        std::vector<int16_t> audioCopy(audioOut.begin(), audioOut.end());
+        strongSelf->_audioCopyBuffer.assign(audioOut.begin(), audioOut.end());
         strongSelf->_gba->getAPU().clearBuffer();
         [strongSelf->_coreLock unlock];
 
-        // 音频同步在 coreLock 之外进行，不阻塞渲染线程
-        {
-          [strongSelf->_audioCondition lock];
+        const auto emuT1 = std::chrono::steady_clock::now();
+        const uint64_t emuNs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(emuT1 - emuT0)
+                .count());
+        strongSelf->_emuTimeNsAccum.fetch_add(emuNs,
+                                              std::memory_order_relaxed);
+        strongSelf->_emuFrameCountAccum.fetch_add(1, std::memory_order_relaxed);
+
+        // 非阻塞写入音频 RingBuffer，完全解除 43Hz 音频回调函数对 60FPS 主循环的限速阻塞
+        if (!strongSelf->_audioCopyBuffer.empty()) {
           [strongSelf->_audioLock lock];
-
-          // 我们等待直到 RingBuffer 有足够空间
-          while (strongSelf->_running.load(std::memory_order_acquire) &&
-                 strongSelf->_audioRingBuffer->size() > 8192) {
-            [strongSelf->_audioLock unlock];
-            [strongSelf->_audioCondition wait];
-            [strongSelf->_audioLock lock];
+          if (strongSelf->_audioRingBuffer->size() <= kMaxAudioFill) {
+            strongSelf->_audioRingBuffer->push(
+                strongSelf->_audioCopyBuffer.data(),
+                strongSelf->_audioCopyBuffer.size());
           }
-
-          if (strongSelf->_running.load(std::memory_order_acquire) &&
-              !audioCopy.empty()) {
-            strongSelf->_audioRingBuffer->push(audioCopy.data(), audioCopy.size());
-          }
-
           [strongSelf->_audioLock unlock];
-          [strongSelf->_audioCondition unlock];
         }
 
-        // Mark that logic has passed VBLANK, safe to encode GPU pass
+        // 交换待显示缓冲并通知渲染线程
         [strongSelf->_displayLock lock];
+        if (useHybridSoftware) {
+          std::swap(strongSelf->_softUpscaledBuf, strongSelf->_softReadyBuf);
+          strongSelf->_readyFrameIsUpscaled = true;
+        } else {
+          strongSelf->_readyFrameIsUpscaled = false;
+        }
         strongSelf->_newFrameReady = true;
+        strongSelf->_hasEverProducedFrame.store(true, std::memory_order_release);
         [strongSelf->_displayLock unlock];
       }
     }
@@ -584,79 +983,114 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
 }
 
 - (void)drawInMTKView:(MTKView *)view {
-  if (!_displayTexture || !_computePipelineState || !_vramBuffers[0] ||
-      !_vramBuffers[1] || !_vramBuffers[2])
+  if (!_displayTexture || !_upscaledTexture || !_computePipelineState ||
+      !_vramBuffers[0] || !_vramBuffers[1] || !_vramBuffers[2])
     return;
 
-  bool shouldDraw = false;
+  bool consumedNewFrame = false;
+  bool useUpscaled = _readyFrameIsUpscaled;
   [self->_displayLock lock];
   if (self->_newFrameReady) {
-    shouldDraw = true;
+    consumedNewFrame = true;
+    useUpscaled = self->_readyFrameIsUpscaled;
     self->_newFrameReady = false;
+    if (useUpscaled) {
+      [_upscaledTexture replaceRegion:MTLRegionMake2D(0, 0, 720, 480)
+                          mipmapLevel:0
+                            withBytes:_softReadyBuf.data()
+                          bytesPerRow:720 * 4];
+    }
   }
   [self->_displayLock unlock];
 
-  if (!shouldDraw)
-    return; // Wait for core emulation to finish a frame
+  if (!consumedNewFrame && !_hasEverProducedFrame.load(std::memory_order_acquire))
+    return; // 首帧尚未生成前暂不绘制
 
+  const bool needComputeThisFrame = (consumedNewFrame && !useUpscaled);
   NSUInteger vramIndex = 0;
-  bool acquiredBuffer = false;
-  for (NSUInteger attempt = 0; attempt < 3; ++attempt) {
-    NSUInteger candidate = (_vramBufferIndex + attempt) % 3;
-    bool expected = false;
-    if (_vramBufferInFlight[candidate].compare_exchange_strong(
-            expected, true, std::memory_order_acquire,
-            std::memory_order_relaxed)) {
-      vramIndex = candidate;
-      acquiredBuffer = true;
-      break;
+  if (needComputeThisFrame) {
+    bool acquiredBuffer = false;
+    for (NSUInteger attempt = 0; attempt < 3; ++attempt) {
+      NSUInteger candidate = (_vramBufferIndex + attempt) % 3;
+      bool expected = false;
+      if (_vramBufferInFlight[candidate].compare_exchange_strong(
+              expected, true, std::memory_order_acquire,
+              std::memory_order_relaxed)) {
+        vramIndex = candidate;
+        acquiredBuffer = true;
+        break;
+      }
     }
+    if (!acquiredBuffer) {
+      // 罕见三缓冲全忙时恢复标志，避免丢失 VSync 信号量
+      [self->_displayLock lock];
+      self->_newFrameReady = true;
+      [self->_displayLock unlock];
+      return;
+    }
+    _vramBufferIndex = (vramIndex + 1) % 3;
   }
-  if (!acquiredBuffer)
-    return;
-  _vramBufferIndex = (vramIndex + 1) % 3;
+
+  // 混合模式纹理已上传完成，立刻唤醒后台线程并行仿真下一帧
+  if (consumedNewFrame && useUpscaled) {
+    dispatch_semaphore_signal(_frameRequestSem);
+  }
 
   id<MTLCommandBuffer> commandBuffer = [_commandQueue commandBuffer];
   if (!commandBuffer) {
-    _vramBufferInFlight[vramIndex].store(false, std::memory_order_release);
+    if (needComputeThisFrame) {
+      _vramBufferInFlight[vramIndex].store(false, std::memory_order_release);
+      dispatch_semaphore_signal(_frameRequestSem);
+    }
     return;
   }
   [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> completedBuffer) {
-    (void)completedBuffer;
-    self->_vramBufferInFlight[vramIndex].store(false,
-                                               std::memory_order_release);
+    // 累加 Metal 硬件真实 GPU 渲染耗时（秒 -> 纳秒）
+    CFTimeInterval gpuStart = completedBuffer.GPUStartTime;
+    CFTimeInterval gpuEnd = completedBuffer.GPUEndTime;
+    if (gpuEnd > gpuStart && (gpuEnd - gpuStart) < 1.0) {
+      uint64_t gpuNs = static_cast<uint64_t>((gpuEnd - gpuStart) * 1e9);
+      self->_gpuTimeNsAccum.fetch_add(gpuNs, std::memory_order_relaxed);
+      self->_gpuFrameCountAccum.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (needComputeThisFrame) {
+      self->_vramBufferInFlight[vramIndex].store(false,
+                                                 std::memory_order_release);
+    }
   }];
   commandBuffer.label = @"GBA Render Command";
 
-  // Dispatch Compute Shader to paint VRAM to _displayTexture
-  id<MTLComputeCommandEncoder> computeEncoder =
-      [commandBuffer computeCommandEncoder];
-  [computeEncoder setComputePipelineState:_computePipelineState];
-  [computeEncoder setTexture:_displayTexture atIndex:0];
-  
-  // 每帧同步最新的 VRAM/PAL/OAM/IO 数据到 Metal 缓冲区
-  // (因为使用 newBufferWithBytes 而非零拷贝，GPU 不会自动看到 CPU 写入)
-  [self->_coreLock lock];
-  if (self->_gba) {
-    auto &bus = self->_gba->getBus();
-    // Rotate staging buffers so the CPU never overwrites the buffer submitted
-    // by the previous frame while the GPU may still be reading it.
-    id<MTLBuffer> vramBuffer = _vramBuffers[vramIndex];
-    memcpy(vramBuffer.contents, bus.getVRAMPointer(), 96 * 1024);
-    [computeEncoder setBuffer:vramBuffer offset:0 atIndex:0];
-    [computeEncoder setBytes:bus.getPalettePointer() length:1024 atIndex:1];
-    [computeEncoder setBytes:bus.getOAMPointer()     length:1024 atIndex:2];
-    [computeEncoder setBytes:bus.getIORegsPointer()  length:4096 atIndex:3];
+  if (needComputeThisFrame) {
+    // Metal GPU PPU Compute Shader 路径
+    id<MTLComputeCommandEncoder> computeEncoder =
+        [commandBuffer computeCommandEncoder];
+    [computeEncoder setComputePipelineState:_computePipelineState];
+    [computeEncoder setTexture:_displayTexture atIndex:0];
+
+    // 每帧同步最新的 VRAM/PAL/OAM/IO 数据到 Metal 缓冲区
+    [self->_coreLock lock];
+    if (self->_gba) {
+      auto &bus = self->_gba->getBus();
+      id<MTLBuffer> vramBuffer = _vramBuffers[vramIndex];
+      memcpy(vramBuffer.contents, bus.getVRAMPointer(), 96 * 1024);
+      [computeEncoder setBuffer:vramBuffer offset:0 atIndex:0];
+      [computeEncoder setBytes:bus.getPalettePointer() length:1024 atIndex:1];
+      [computeEncoder setBytes:bus.getOAMPointer() length:1024 atIndex:2];
+      [computeEncoder setBytes:bus.getIORegsPointer() length:4096 atIndex:3];
+    }
+    [self->_coreLock unlock];
+
+    // Metal 模式已完成 VRAM 快照拷贝，此时再触发下一帧仿真（零锁竞争）
+    dispatch_semaphore_signal(_frameRequestSem);
+
+    MTLSize threadsPerGrid = MTLSizeMake(240, 160, 1);
+    MTLSize threadsPerThreadgroup = MTLSizeMake(16, 16, 1);
+    [computeEncoder dispatchThreads:threadsPerGrid
+              threadsPerThreadgroup:threadsPerThreadgroup];
+    [computeEncoder endEncoding];
   }
-  [self->_coreLock unlock];
 
-  MTLSize threadsPerGrid = MTLSizeMake(240, 160, 1);
-  MTLSize threadsPerThreadgroup = MTLSizeMake(16, 16, 1);
-  [computeEncoder dispatchThreads:threadsPerGrid
-            threadsPerThreadgroup:threadsPerThreadgroup];
-  [computeEncoder endEncoding];
-
-  // Display Phase — fragment shader does CAS inlined (no extra compute pass)
+  // 上屏呈现通道（混合模式绑定 720x480 纹理并关闭 CAS，Metal 模式绑定 240x160 + CAS）
   MTLRenderPassDescriptor *renderPassDescriptor =
       view.currentRenderPassDescriptor;
   if (renderPassDescriptor != nil) {
@@ -670,10 +1104,13 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
 
     [renderEncoder setRenderPipelineState:_pipelineState];
     [renderEncoder setVertexBuffer:_vertexBuffer offset:0 atIndex:0];
-    // 采样 PPU 输出（含 CAS inlined in fragment shader）
-    [renderEncoder setFragmentTexture:_displayTexture atIndex:0];
-    // CAS scale param (buffer slot 1)
-    [renderEncoder setFragmentBuffer:_casScaleBuffer offset:0 atIndex:1];
+    [renderEncoder
+        setFragmentTexture:(useUpscaled ? _upscaledTexture : _displayTexture)
+                   atIndex:0];
+    [renderEncoder
+        setFragmentBuffer:(useUpscaled ? _casOffBuffer : _casScaleBuffer)
+                   offset:0
+                  atIndex:1];
 
     [renderEncoder drawPrimitives:MTLPrimitiveTypeTriangle
                       vertexStart:0
@@ -681,6 +1118,17 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
 
     [renderEncoder endEncoding];
     [commandBuffer presentDrawable:view.currentDrawable];
+    if (consumedNewFrame) {
+      const auto nowTs = std::chrono::steady_clock::now();
+      [_perfLock lock];
+      _presentTimestamps.push_back(nowTs);
+      while (!_presentTimestamps.empty() &&
+             std::chrono::duration<double>(nowTs - _presentTimestamps.front())
+                     .count() > 1.2) {
+        _presentTimestamps.pop_front();
+      }
+      [_perfLock unlock];
+    }
   }
   [commandBuffer commit];
 }
@@ -691,6 +1139,20 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
 
 - (BOOL)acceptsFirstResponder {
   return YES;
+}
+
+- (BOOL)becomeFirstResponder {
+  return YES;
+}
+
+- (BOOL)resignFirstResponder {
+  _keyState.store(0x03FFu, std::memory_order_release);
+  return YES;
+}
+
+- (void)mouseDown:(NSEvent *)event {
+  (void)event;
+  [self.window makeFirstResponder:self];
 }
 
 - (void)keyDown:(NSEvent *)event {
@@ -723,8 +1185,9 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
     mask = Core::IO::KEY_UP;
     break; // Up Arrow
   case 0x24:
+  case 0x4C:
     mask = Core::IO::KEY_START;
-    break; // Enter -> Start
+    break; // Return / Keypad Enter -> Start
   case 0x33:
     mask = Core::IO::KEY_SELECT;
     break; // Backspace -> Select
@@ -738,17 +1201,12 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
     return;
   }
 
-  if (_emulationQueue) {
-    __weak MetalView *weakSelf = self;
-    dispatch_async(_emulationQueue, ^{
-      MetalView *strongSelf = weakSelf;
-      if (!strongSelf)
-        return;
-      [strongSelf->_coreLock lock];
-      if (strongSelf->_gba && !strongSelf->_tearingDown)
-        strongSelf->_gba->setKeyStatus(mask, pressed);
-      [strongSelf->_coreLock unlock];
-    });
+  // 直接原子更新按键状态，避免向被仿真死循环占用的串行队列异步派发导致永久饥饿
+  if (pressed) {
+    uint16_t inv = static_cast<uint16_t>(~mask);
+    _keyState.fetch_and(inv, std::memory_order_release);
+  } else {
+    _keyState.fetch_or(mask, std::memory_order_release);
   }
 }
 
