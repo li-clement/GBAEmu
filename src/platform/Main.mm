@@ -405,10 +405,7 @@ static NSColor *colorForLoad(double pct, double warnPct, double highPct,
       break;
     }
   }
-  NSString *lcdTag =
-      (snap.mode != RenderPipelineModeMetalGPU && snap.lcdColorEnabled)
-          ? @"+LCD"
-          : @"";
+  NSString *lcdTag = snap.lcdColorEnabled ? @"+LCD" : @"";
   appendPart([NSString stringWithFormat:@"%@%@%@", modeTag, filterTag, lcdTag],
              amxBaseColor, boldMonoFont);
 
@@ -596,7 +593,7 @@ static NSColor *colorForLoad(double pct, double warnPct, double highPct,
     item.state = (item.tag == filter) ? NSControlStateValueOn
                                       : NSControlStateValueOff;
   }
-  self.lcdMenuItem.enabled = filterActive;
+  self.lcdMenuItem.enabled = YES;
   self.lcdMenuItem.state = [self.metalView lcdColorCorrectionEnabled]
                                ? NSControlStateValueOn
                                : NSControlStateValueOff;

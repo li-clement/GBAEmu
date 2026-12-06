@@ -170,6 +170,251 @@ inline double lanczos3Kernel(double x) {
   return sincPi(x) * sincPi(x / 3.0);
 }
 
+// 原地流式 RGBA8888 LCD 3x3 色彩校正（直接在 [0..255] 域运算，零 SoA 拆包/回包）
+void applyLcdColorMatrixRGBA(const uint32_t *srcRGBA, int width, int height,
+                             size_t srcPixelStride, uint32_t *dstRGBA,
+                             size_t dstPixelStride, const float mat3x3[9],
+                             const float bias[3]) {
+  const float b0 = bias[0] * 255.0f;
+  const float b1 = bias[1] * 255.0f;
+  const float b2 = bias[2] * 255.0f;
+#ifdef __ARM_NEON
+  const float32x4_t m00 = vdupq_n_f32(mat3x3[0]);
+  const float32x4_t m01 = vdupq_n_f32(mat3x3[1]);
+  const float32x4_t m02 = vdupq_n_f32(mat3x3[2]);
+  const float32x4_t m10 = vdupq_n_f32(mat3x3[3]);
+  const float32x4_t m11 = vdupq_n_f32(mat3x3[4]);
+  const float32x4_t m12 = vdupq_n_f32(mat3x3[5]);
+  const float32x4_t m20 = vdupq_n_f32(mat3x3[6]);
+  const float32x4_t m21 = vdupq_n_f32(mat3x3[7]);
+  const float32x4_t m22 = vdupq_n_f32(mat3x3[8]);
+  const float32x4_t vb0 = vdupq_n_f32(b0);
+  const float32x4_t vb1 = vdupq_n_f32(b1);
+  const float32x4_t vb2 = vdupq_n_f32(b2);
+  const float32x4_t vZero = vdupq_n_f32(0.0f);
+  const float32x4_t v255 = vdupq_n_f32(255.0f);
+  const uint8x8_t vAlpha = vdup_n_u8(0xFFu);
+
+  auto transform4 = [&](float32x4_t r, float32x4_t g, float32x4_t b,
+                        float32x4_t &outR, float32x4_t &outG,
+                        float32x4_t &outB) {
+    outR = vminq_f32(
+        vmaxq_f32(vfmaq_f32(vfmaq_f32(vfmaq_f32(vb0, m00, r), m01, g), m02, b),
+                  vZero),
+        v255);
+    outG = vminq_f32(
+        vmaxq_f32(vfmaq_f32(vfmaq_f32(vfmaq_f32(vb1, m10, r), m11, g), m12, b),
+                  vZero),
+        v255);
+    outB = vminq_f32(
+        vmaxq_f32(vfmaq_f32(vfmaq_f32(vfmaq_f32(vb2, m20, r), m21, g), m22, b),
+                  vZero),
+        v255);
+  };
+  auto pack8 = [&](float32x4_t lo, float32x4_t hi) -> uint8x8_t {
+    return vqmovn_u16(
+        vcombine_u16(vqmovn_u32(vcvtnq_u32_f32(lo)),
+                     vqmovn_u32(vcvtnq_u32_f32(hi))));
+  };
+#endif
+
+  for (int y = 0; y < height; ++y) {
+    const uint32_t *srcRow = srcRGBA + static_cast<size_t>(y) * srcPixelStride;
+    uint32_t *dstRow = dstRGBA + static_cast<size_t>(y) * dstPixelStride;
+    int x = 0;
+#ifdef __ARM_NEON
+    for (; x <= width - 8; x += 8) {
+      uint8x8x4_t px = vld4_u8(reinterpret_cast<const uint8_t *>(srcRow + x));
+      uint16x8_t r16 = vmovl_u8(px.val[0]);
+      uint16x8_t g16 = vmovl_u8(px.val[1]);
+      uint16x8_t b16 = vmovl_u8(px.val[2]);
+
+      float32x4_t rLo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(r16)));
+      float32x4_t rHi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(r16)));
+      float32x4_t gLo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(g16)));
+      float32x4_t gHi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(g16)));
+      float32x4_t bLo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(b16)));
+      float32x4_t bHi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(b16)));
+
+      float32x4_t orLo, ogLo, obLo, orHi, ogHi, obHi;
+      transform4(rLo, gLo, bLo, orLo, ogLo, obLo);
+      transform4(rHi, gHi, bHi, orHi, ogHi, obHi);
+
+      uint8x8x4_t outPx;
+      outPx.val[0] = pack8(orLo, orHi);
+      outPx.val[1] = pack8(ogLo, ogHi);
+      outPx.val[2] = pack8(obLo, obHi);
+      outPx.val[3] = vAlpha;
+      vst4_u8(reinterpret_cast<uint8_t *>(dstRow + x), outPx);
+    }
+#endif
+    for (; x < width; ++x) {
+      const uint32_t c = srcRow[x];
+      const float r = static_cast<float>(c & 0xFFu);
+      const float g = static_cast<float>((c >> 8) & 0xFFu);
+      const float b = static_cast<float>((c >> 16) & 0xFFu);
+      const float rr = std::clamp(mat3x3[0] * r + mat3x3[1] * g + mat3x3[2] * b + b0,
+                                  0.0f, 255.0f);
+      const float gg = std::clamp(mat3x3[3] * r + mat3x3[4] * g + mat3x3[5] * b + b1,
+                                  0.0f, 255.0f);
+      const float bb = std::clamp(mat3x3[6] * r + mat3x3[7] * g + mat3x3[8] * b + b2,
+                                  0.0f, 255.0f);
+      const uint32_t ur = static_cast<uint32_t>(std::lround(rr)) & 0xFFu;
+      const uint32_t ug = static_cast<uint32_t>(std::lround(gg)) & 0xFFu;
+      const uint32_t ub = static_cast<uint32_t>(std::lround(bb)) & 0xFFu;
+      dstRow[x] = (0xFFu << 24) | (ub << 16) | (ug << 8) | ur;
+    }
+  }
+}
+
+// PixelSharp 整数倍锐利直出（零浮点转换、零模糊、整行 memcpy 复用）
+void upscalePixelSharpInt(const uint32_t *srcRGBA, size_t srcPixelStride,
+                          uint32_t *dstRGBA, int dstW, int dstH,
+                          size_t dstPixelStride) {
+  const int scaleX = dstW / 240;
+  const int scaleY = dstH / 160;
+  const size_t rowBytes = static_cast<size_t>(dstW) * sizeof(uint32_t);
+
+  for (int sy = 0; sy < 160; ++sy) {
+    const uint32_t *srcRow = srcRGBA + static_cast<size_t>(sy) * srcPixelStride;
+    uint32_t *dstRow0 =
+        dstRGBA + static_cast<size_t>(sy * scaleY) * dstPixelStride;
+
+    if (scaleX == 3) {
+      int sx = 0;
+      for (; sx <= 240 - 4; sx += 4) {
+        const uint32_t p0 = srcRow[sx + 0];
+        const uint32_t p1 = srcRow[sx + 1];
+        const uint32_t p2 = srcRow[sx + 2];
+        const uint32_t p3 = srcRow[sx + 3];
+        uint32_t *d = dstRow0 + sx * 3;
+        d[0] = p0;
+        d[1] = p0;
+        d[2] = p0;
+        d[3] = p1;
+        d[4] = p1;
+        d[5] = p1;
+        d[6] = p2;
+        d[7] = p2;
+        d[8] = p2;
+        d[9] = p3;
+        d[10] = p3;
+        d[11] = p3;
+      }
+      for (; sx < 240; ++sx) {
+        const uint32_t p = srcRow[sx];
+        uint32_t *d = dstRow0 + sx * 3;
+        d[0] = p;
+        d[1] = p;
+        d[2] = p;
+      }
+    } else {
+      for (int sx = 0; sx < 240; ++sx) {
+        const uint32_t p = srcRow[sx];
+        uint32_t *d = dstRow0 + sx * scaleX;
+        for (int dx = 0; dx < scaleX; ++dx) {
+          d[dx] = p;
+        }
+      }
+    }
+
+    for (int dy = 1; dy < scaleY; ++dy) {
+      std::memcpy(dstRow0 + static_cast<size_t>(dy) * dstPixelStride, dstRow0,
+                  rowBytes);
+    }
+  }
+}
+
+// LCDGrid 整数倍查表直出（与浮点 weightV * src * weightH 误差 <= 1 LSB）
+void upscaleLcdGridInt(const uint32_t *srcRGBA, size_t srcPixelStride,
+                       uint32_t *dstRGBA, int dstW, int dstH,
+                       size_t dstPixelStride) {
+  const int scaleX = dstW / 240;
+  const int scaleY = dstH / 160;
+
+  static const auto kLuts = []() {
+    struct GridLuts {
+      uint8_t corner[256]; // 0.93 * 0.93
+      uint8_t edge[256];   // 0.93 * 1.04 (3x)
+      uint8_t center[256]; // 1.04 * 1.04 (3x)
+      uint8_t edgeN[256];  // 0.93 * 1.03 (>=4x)
+      uint8_t midN[256];   // 1.03 * 1.03 (>=4x)
+    } luts{};
+    for (int i = 0; i < 256; ++i) {
+      auto makeByte = [i](double gain) -> uint8_t {
+        return static_cast<uint8_t>(
+            std::clamp<int>(static_cast<int>(std::lround(i * gain)), 0, 255));
+      };
+      luts.corner[i] = makeByte(0.93 * 0.93);
+      luts.edge[i] = makeByte(0.93 * 1.04);
+      luts.center[i] = makeByte(1.04 * 1.04);
+      luts.edgeN[i] = makeByte(0.93 * 1.03);
+      luts.midN[i] = makeByte(1.03 * 1.03);
+    }
+    return luts;
+  }();
+
+  auto applyLutPixel = [](uint32_t c, const uint8_t lut[256]) -> uint32_t {
+    const uint32_t r = lut[c & 0xFFu];
+    const uint32_t g = lut[(c >> 8) & 0xFFu];
+    const uint32_t b = lut[(c >> 16) & 0xFFu];
+    return 0xFF000000u | (b << 16) | (g << 8) | r;
+  };
+
+  if (scaleX == 3 && scaleY == 3) {
+    for (int sy = 0; sy < 160; ++sy) {
+      const uint32_t *srcRow =
+          srcRGBA + static_cast<size_t>(sy) * srcPixelStride;
+      uint32_t *d0 = dstRGBA + static_cast<size_t>(sy * 3 + 0) * dstPixelStride;
+      uint32_t *d1 = dstRGBA + static_cast<size_t>(sy * 3 + 1) * dstPixelStride;
+      uint32_t *d2 = dstRGBA + static_cast<size_t>(sy * 3 + 2) * dstPixelStride;
+
+      for (int sx = 0; sx < 240; ++sx) {
+        const uint32_t c = srcRow[sx];
+        const uint32_t cCorner = applyLutPixel(c, kLuts.corner);
+        const uint32_t cEdge = applyLutPixel(c, kLuts.edge);
+        const uint32_t cCenter = applyLutPixel(c, kLuts.center);
+        const int dx = sx * 3;
+
+        d0[dx + 0] = cCorner;
+        d0[dx + 1] = cEdge;
+        d0[dx + 2] = cCorner;
+
+        d1[dx + 0] = cEdge;
+        d1[dx + 1] = cCenter;
+        d1[dx + 2] = cEdge;
+
+        d2[dx + 0] = cCorner;
+        d2[dx + 1] = cEdge;
+        d2[dx + 2] = cCorner;
+      }
+    }
+    return;
+  }
+
+  for (int sy = 0; sy < 160; ++sy) {
+    const uint32_t *srcRow = srcRGBA + static_cast<size_t>(sy) * srcPixelStride;
+    for (int dy = 0; dy < scaleY; ++dy) {
+      const bool yEdge = (dy == 0 || dy == scaleY - 1);
+      uint32_t *dstRow =
+          dstRGBA + static_cast<size_t>(sy * scaleY + dy) * dstPixelStride;
+      for (int sx = 0; sx < 240; ++sx) {
+        const uint32_t c = srcRow[sx];
+        const uint32_t cEdgeVal = applyLutPixel(
+            c, yEdge ? kLuts.corner : ((scaleX == 3) ? kLuts.edge : kLuts.edgeN));
+        const uint32_t cMidVal = applyLutPixel(
+            c, yEdge ? ((scaleX == 3) ? kLuts.edge : kLuts.edgeN)
+                     : ((scaleX == 3) ? kLuts.center : kLuts.midN));
+        uint32_t *d = dstRow + sx * scaleX;
+        for (int dx = 0; dx < scaleX; ++dx) {
+          const bool xEdge = (dx == 0 || dx == scaleX - 1);
+          d[dx] = xEdge ? cEdgeVal : cMidVal;
+        }
+      }
+    }
+  }
+}
+
 // 统一构造 OAM 尺寸查表
 constexpr int kObjSizes[3][4][2] = {
     {{8, 8}, {16, 16}, {32, 32}, {64, 64}},
@@ -289,7 +534,57 @@ void PPU::buildOamRowTable(const uint8_t *oam, LineOamList outRows[160]) {
 void PPU::updateOamRowTable() {
   if (!bus->isOamDirty())
     return;
-  buildOamRowTable(bus->getOAMPointer(), oamRows_);
+  const uint8_t *oam = bus->getOAMPointer();
+  buildOamRowTable(oam, oamRows_);
+
+  // 同步填充 128 条预解码 OAM 缓存，消除扫描线绘制阶段重复拆位
+  for (int i = 0; i < 128; ++i) {
+    DecodedObj &obj = decodedObjs_[i];
+    obj = DecodedObj{};
+    const int off = i * 8;
+    const uint16_t attr0 = Bus::load16LE(&oam[off]);
+    const int objMode = (attr0 >> 8) & 0x3;
+    const int gfxMode = (attr0 >> 10) & 0x3;
+    const int shape = (attr0 >> 14) & 0x3;
+    if (objMode == 2 || gfxMode == 3 || shape == 3)
+      continue;
+
+    const uint16_t attr1 = Bus::load16LE(&oam[off + 2]);
+    const int size = (attr1 >> 14) & 0x3;
+    const int width = kObjSizes[shape][size][0];
+    const int height = kObjSizes[shape][size][1];
+    const bool isDoubleSize = (objMode == 3);
+    const int boxW = isDoubleSize ? (width * 2) : width;
+    const int boxH = isDoubleSize ? (height * 2) : height;
+
+    int x = attr1 & 0x1FF;
+    if (x >= 256)
+      x -= 512;
+    int y = attr0 & 0xFF;
+    if (y >= 160)
+      y -= 256;
+    if (x + boxW <= 0 || x >= 240 || y + boxH <= 0 || y >= 160)
+      continue;
+
+    const uint16_t attr2 = Bus::load16LE(&oam[off + 4]);
+    obj.x = static_cast<int16_t>(x);
+    obj.y = static_cast<int16_t>(y);
+    obj.tileIndex = static_cast<uint16_t>(attr2 & 0x3FFu);
+    obj.width = static_cast<uint8_t>(width);
+    obj.height = static_cast<uint8_t>(height);
+    obj.boxW = static_cast<uint8_t>(boxW);
+    obj.boxH = static_cast<uint8_t>(boxH);
+    obj.objMode = static_cast<uint8_t>(objMode);
+    obj.gfxMode = static_cast<uint8_t>(gfxMode);
+    obj.colorMode = static_cast<uint8_t>((attr0 >> 13) & 1u);
+    obj.priority = static_cast<uint8_t>((attr2 >> 10) & 3u);
+    obj.paletteBank = static_cast<uint8_t>((attr2 >> 12) & 0xFu);
+    obj.hFlip = static_cast<uint8_t>((attr1 >> 12) & 1u);
+    obj.vFlip = static_cast<uint8_t>((attr1 >> 13) & 1u);
+    obj.affIdx = static_cast<uint8_t>((attr1 >> 9) & 0x1Fu);
+    obj.valid = 1;
+  }
+
   bus->clearOamDirty();
 }
 
@@ -333,8 +628,29 @@ void PPU::captureScanlineState(int line) {
     st.bg2pd = static_cast<int16_t>(bus->readIO16Direct(IO::BG2PD));
     int32_t x2 = static_cast<int32_t>(bus->readIO32Direct(IO::BG2X_L));
     int32_t y2 = static_cast<int32_t>(bus->readIO32Direct(IO::BG2Y_L));
-    st.bg2x = (x2 << 4) >> 4;
-    st.bg2y = (y2 << 4) >> 4;
+    x2 = (x2 << 4) >> 4;
+    y2 = (y2 << 4) >> 4;
+
+    const uint8_t affDirty = bus->consumeBgAffineRefDirty();
+    if (line == 0 || (affDirty & 0x01u) != 0 || lastBg2Line_ != line - 1) {
+      bg2IntX_ = (line == 0 || (affDirty & 0x01u) != 0)
+                     ? x2
+                     : (x2 + static_cast<int32_t>(st.bg2pb) * line);
+    } else {
+      bg2IntX_ += st.bg2pb;
+    }
+    if (line == 0 || (affDirty & 0x02u) != 0 || lastBg2Line_ != line - 1) {
+      bg2IntY_ = (line == 0 || (affDirty & 0x02u) != 0)
+                     ? y2
+                     : (y2 + static_cast<int32_t>(st.bg2pd) * line);
+    } else {
+      bg2IntY_ += st.bg2pd;
+    }
+    lastBg2Line_ = line;
+
+    // 供 GPU 逐行按 ref + line*pb 计算（若行内被 HBlank 改写过，则校准虚拟基准点使GPU精确匹配）
+    st.bg2x = bg2IntX_ - static_cast<int32_t>(st.bg2pb) * line;
+    st.bg2y = bg2IntY_ - static_cast<int32_t>(st.bg2pd) * line;
   }
   if (mode == 2) {
     st.bg3pa = static_cast<int16_t>(bus->readIO16Direct(IO::BG3PA));
@@ -343,8 +659,28 @@ void PPU::captureScanlineState(int line) {
     st.bg3pd = static_cast<int16_t>(bus->readIO16Direct(IO::BG3PD));
     int32_t x3 = static_cast<int32_t>(bus->readIO32Direct(IO::BG3X_L));
     int32_t y3 = static_cast<int32_t>(bus->readIO32Direct(IO::BG3Y_L));
-    st.bg3x = (x3 << 4) >> 4;
-    st.bg3y = (y3 << 4) >> 4;
+    x3 = (x3 << 4) >> 4;
+    y3 = (y3 << 4) >> 4;
+
+    const uint8_t affDirty = bus->consumeBgAffineRefDirty();
+    if (line == 0 || (affDirty & 0x04u) != 0 || lastBg3Line_ != line - 1) {
+      bg3IntX_ = (line == 0 || (affDirty & 0x04u) != 0)
+                     ? x3
+                     : (x3 + static_cast<int32_t>(st.bg3pb) * line);
+    } else {
+      bg3IntX_ += st.bg3pb;
+    }
+    if (line == 0 || (affDirty & 0x08u) != 0 || lastBg3Line_ != line - 1) {
+      bg3IntY_ = (line == 0 || (affDirty & 0x08u) != 0)
+                     ? y3
+                     : (y3 + static_cast<int32_t>(st.bg3pd) * line);
+    } else {
+      bg3IntY_ += st.bg3pd;
+    }
+    lastBg3Line_ = line;
+
+    st.bg3x = bg3IntX_ - static_cast<int32_t>(st.bg3pb) * line;
+    st.bg3y = bg3IntY_ - static_cast<int32_t>(st.bg3pd) * line;
   }
 }
 
@@ -541,10 +877,179 @@ void PPU::generateAffineGridBatch(int bgIndex, int startLine, int lineCount,
                                                  outTexX, outTexY);
 }
 
+void PPU::BandedWeights1D::buildLanczos3(int sLen, int dLen) {
+  if (srcLen == sLen && dstLen == dLen &&
+      starts.size() == static_cast<size_t>(dLen)) {
+    return;
+  }
+  srcLen = sLen;
+  dstLen = dLen;
+  starts.resize(static_cast<size_t>(dLen));
+  counts.resize(static_cast<size_t>(dLen));
+  weights.assign(static_cast<size_t>(dLen) * 6u, 0.0f);
+
+  // 与 buildLanczos3Weights 完全一致的核与归一化，仅保留非零支集
+  const double scale =
+      (dLen < sLen) ? (static_cast<double>(sLen) / dLen) : 1.0;
+  const double radius = 3.0 * scale;
+
+  std::vector<double> tmp;
+  for (int d = 0; d < dLen; ++d) {
+    const double center =
+        (d + 0.5) * (static_cast<double>(sLen) / dLen) - 0.5;
+    int s0 = std::max(0, static_cast<int>(std::floor(center - radius)) + 1);
+    int s1 = std::min(sLen - 1, static_cast<int>(std::ceil(center + radius)) - 1);
+    if (s1 < s0) {
+      int nearest = std::clamp(static_cast<int>(std::lround(center)), 0, sLen - 1);
+      s0 = s1 = nearest;
+    }
+
+    // 限制上采样阶段最多 6 个 tap；下采样截断至前 6 个最强或均匀分块
+    int cnt = s1 - s0 + 1;
+    if (cnt > 6) {
+      s0 = std::clamp(static_cast<int>(std::floor(center)) - 2, 0,
+                      std::max(0, sLen - 6));
+      cnt = std::min(6, sLen - s0);
+      s1 = s0 + cnt - 1;
+    }
+
+    tmp.resize(static_cast<size_t>(cnt));
+    double sum = 0.0;
+    for (int k = 0; k < cnt; ++k) {
+      const double w = lanczos3Kernel((static_cast<double>(s0 + k) - center) / scale);
+      tmp[static_cast<size_t>(k)] = w;
+      sum += w;
+    }
+    const double invSum = (std::abs(sum) > 1e-12) ? (1.0 / sum) : 1.0;
+
+    starts[static_cast<size_t>(d)] = s0;
+    counts[static_cast<size_t>(d)] = static_cast<uint8_t>(cnt);
+    float *wDst = weights.data() + static_cast<size_t>(d) * 6u;
+    for (int k = 0; k < cnt; ++k) {
+      wDst[k] = static_cast<float>(tmp[static_cast<size_t>(k)] * invSum);
+    }
+  }
+}
+
+void PPU::upscaleBandedLanczos3(const uint32_t *srcRGBA, size_t srcPixelStride,
+                                uint32_t *dstRGBA, int dstW, int dstH,
+                                size_t dstPixelStride) {
+  bandedLanczosH_.buildLanczos3(240, dstW);
+  bandedLanczosV_.buildLanczos3(160, dstH);
+
+  const size_t midFloats = static_cast<size_t>(160) * dstW;
+  float *midR = bandedMidR_.ensure(midFloats);
+  float *midG = bandedMidG_.ensure(midFloats);
+  float *midB = bandedMidB_.ensure(midFloats);
+
+  // Pass 1：水平 6-tap 带状卷积（240 -> dstW，每像素最多 6 次乘加）
+  for (int sy = 0; sy < 160; ++sy) {
+    const uint32_t *srcRow = srcRGBA + static_cast<size_t>(sy) * srcPixelStride;
+    float *mr = midR + static_cast<size_t>(sy) * dstW;
+    float *mg = midG + static_cast<size_t>(sy) * dstW;
+    float *mb = midB + static_cast<size_t>(sy) * dstW;
+
+    for (int dx = 0; dx < dstW; ++dx) {
+      const int s0 = bandedLanczosH_.starts[static_cast<size_t>(dx)];
+      const int cnt = bandedLanczosH_.counts[static_cast<size_t>(dx)];
+      const float *w = bandedLanczosH_.weights.data() + static_cast<size_t>(dx) * 6u;
+      float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+      for (int k = 0; k < cnt; ++k) {
+        const uint32_t px = srcRow[s0 + k];
+        const float wk = w[k];
+        sr += static_cast<float>(px & 0xFFu) * wk;
+        sg += static_cast<float>((px >> 8) & 0xFFu) * wk;
+        sb += static_cast<float>((px >> 16) & 0xFFu) * wk;
+      }
+      mr[dx] = sr;
+      mg[dx] = sg;
+      mb[dx] = sb;
+    }
+  }
+
+  // Pass 2：垂直 6-tap 带状卷积 + NEON 8 像素并发打包写入 RGBA8888
+#ifdef __ARM_NEON
+  const float32x4_t vZero = vdupq_n_f32(0.0f);
+  const float32x4_t v255 = vdupq_n_f32(255.0f);
+  const uint8x8_t vAlpha = vdup_n_u8(0xFFu);
+#endif
+  for (int dy = 0; dy < dstH; ++dy) {
+    const int s0 = bandedLanczosV_.starts[static_cast<size_t>(dy)];
+    const int cnt = bandedLanczosV_.counts[static_cast<size_t>(dy)];
+    const float *w = bandedLanczosV_.weights.data() + static_cast<size_t>(dy) * 6u;
+    uint32_t *dstRow = dstRGBA + static_cast<size_t>(dy) * dstPixelStride;
+
+    int dx = 0;
+#ifdef __ARM_NEON
+    for (; dx <= dstW - 8; dx += 8) {
+      float32x4_t rLo = vdupq_n_f32(0.0f), rHi = vdupq_n_f32(0.0f);
+      float32x4_t gLo = vdupq_n_f32(0.0f), gHi = vdupq_n_f32(0.0f);
+      float32x4_t bLo = vdupq_n_f32(0.0f), bHi = vdupq_n_f32(0.0f);
+      for (int k = 0; k < cnt; ++k) {
+        const size_t rowOff = static_cast<size_t>(s0 + k) * dstW + dx;
+        const float wk = w[k];
+        rLo = vfmaq_n_f32(rLo, vld1q_f32(midR + rowOff + 0), wk);
+        rHi = vfmaq_n_f32(rHi, vld1q_f32(midR + rowOff + 4), wk);
+        gLo = vfmaq_n_f32(gLo, vld1q_f32(midG + rowOff + 0), wk);
+        gHi = vfmaq_n_f32(gHi, vld1q_f32(midG + rowOff + 4), wk);
+        bLo = vfmaq_n_f32(bLo, vld1q_f32(midB + rowOff + 0), wk);
+        bHi = vfmaq_n_f32(bHi, vld1q_f32(midB + rowOff + 4), wk);
+      }
+      auto toU8 = [&](float32x4_t lo, float32x4_t hi) -> uint8x8_t {
+        lo = vminq_f32(vmaxq_f32(lo, vZero), v255);
+        hi = vminq_f32(vmaxq_f32(hi, vZero), v255);
+        return vqmovn_u16(vcombine_u16(vqmovn_u32(vcvtnq_u32_f32(lo)),
+                                       vqmovn_u32(vcvtnq_u32_f32(hi))));
+      };
+      uint8x8x4_t outPx;
+      outPx.val[0] = toU8(rLo, rHi);
+      outPx.val[1] = toU8(gLo, gHi);
+      outPx.val[2] = toU8(bLo, bHi);
+      outPx.val[3] = vAlpha;
+      vst4_u8(reinterpret_cast<uint8_t *>(dstRow + dx), outPx);
+    }
+#endif
+    for (; dx < dstW; ++dx) {
+      float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+      for (int k = 0; k < cnt; ++k) {
+        const size_t rowOff = static_cast<size_t>(s0 + k) * dstW + dx;
+        const float wk = w[k];
+        sr += midR[rowOff] * wk;
+        sg += midG[rowOff] * wk;
+        sb += midB[rowOff] * wk;
+      }
+      const uint32_t ur = static_cast<uint32_t>(
+          std::lround(std::clamp(sr, 0.0f, 255.0f))) & 0xFFu;
+      const uint32_t ug = static_cast<uint32_t>(
+          std::lround(std::clamp(sg, 0.0f, 255.0f))) & 0xFFu;
+      const uint32_t ub = static_cast<uint32_t>(
+          std::lround(std::clamp(sb, 0.0f, 255.0f))) & 0xFFu;
+      dstRow[dx] = 0xFF000000u | (ub << 16) | (ug << 8) | ur;
+    }
+  }
+}
+
 void PPU::applyColorCorrectionFrame(uint32_t *rgbaFrame, int width, int height,
                                     size_t pixelStride) {
   if (!rgbaFrame || width <= 0 || height <= 0)
     return;
+
+  const Core::Accel::Backend backend = Core::Accel::getActiveBackend();
+  if (backend == Core::Accel::Backend::Auto ||
+      backend == Core::Accel::Backend::NEON ||
+      backend == Core::Accel::Backend::Scalar) {
+    const auto t0 = std::chrono::steady_clock::now();
+    applyLcdColorMatrixRGBA(rgbaFrame, width, height, pixelStride, rgbaFrame,
+                            pixelStride, kGbaLcdColorMatrix, kGbaLcdColorBias);
+    const auto t1 = std::chrono::steady_clock::now();
+    Core::Accel::recordOpTime(
+        backend, false,
+        static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0)
+                .count()));
+    return;
+  }
+
   const size_t totalPixels = static_cast<size_t>(width) * height;
   ensureSourcePlanes(totalPixels);
 
@@ -557,7 +1062,7 @@ void PPU::applyColorCorrectionFrame(uint32_t *rgbaFrame, int width, int height,
       colorPlaneB_.ptr);
   const auto t1 = std::chrono::steady_clock::now();
   Core::Accel::recordOpTime(
-      Core::Accel::getActiveBackend(), false,
+      backend, false,
       static_cast<uint64_t>(
           std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0)
               .count()));
@@ -572,6 +1077,62 @@ void PPU::postProcessAndUpscale(const uint32_t *src240x160,
   if (!src240x160 || !dstRGBA || dstW <= 0 || dstH <= 0)
     return;
 
+  const Core::Accel::Backend backend = Core::Accel::getActiveBackend();
+  const bool useSparseFastPath = (backend == Core::Accel::Backend::Auto ||
+                                  backend == Core::Accel::Backend::NEON ||
+                                  backend == Core::Accel::Backend::Scalar);
+
+  if (useSparseFastPath) {
+    const bool isIntScale = (dstW >= 240 && dstH >= 160 &&
+                             (dstW % 240) == 0 && (dstH % 160) == 0);
+    const bool canDirectSparse =
+        (dstW == 240 && dstH == 160) ||
+        (filter == UpscaleFilter::PixelSharp && isIntScale) ||
+        (filter == UpscaleFilter::LCDGrid && isIntScale &&
+         (dstW / 240) >= 3 && (dstH / 160) >= 3) ||
+        (filter == UpscaleFilter::Lanczos3);
+
+    if (canDirectSparse) {
+      const auto t0 = std::chrono::steady_clock::now();
+      const uint32_t *workRGBA = src240x160;
+      size_t workStride = srcPixelStride;
+
+      if (applyLcdColor) {
+        applyLcdColorMatrixRGBA(src240x160, 240, 160, srcPixelStride,
+                                lcdNativeBuf_, 240u, kGbaLcdColorMatrix,
+                                kGbaLcdColorBias);
+        workRGBA = lcdNativeBuf_;
+        workStride = 240u;
+      }
+
+      if (dstW == 240 && dstH == 160) {
+        for (int y = 0; y < 160; ++y) {
+          std::memcpy(dstRGBA + static_cast<size_t>(y) * dstPixelStride,
+                      workRGBA + static_cast<size_t>(y) * workStride,
+                      240u * sizeof(uint32_t));
+        }
+      } else if (filter == UpscaleFilter::PixelSharp) {
+        upscalePixelSharpInt(workRGBA, workStride, dstRGBA, dstW, dstH,
+                             dstPixelStride);
+      } else if (filter == UpscaleFilter::LCDGrid) {
+        upscaleLcdGridInt(workRGBA, workStride, dstRGBA, dstW, dstH,
+                          dstPixelStride);
+      } else {
+        upscaleBandedLanczos3(workRGBA, workStride, dstRGBA, dstW, dstH,
+                              dstPixelStride);
+      }
+
+      const auto t1 = std::chrono::steady_clock::now();
+      Core::Accel::recordOpTime(
+          backend, false,
+          static_cast<uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0)
+                  .count()));
+      return;
+    }
+  }
+
+  // AMX / Accelerate / 非整数倍回退路径：3 通道垂直 GEMM 合批 + 水平 GEMM
   constexpr size_t kSrcPixels = 240u * 160u;
   ensureSourcePlanes(kSrcPixels);
 
@@ -590,7 +1151,7 @@ void PPU::postProcessAndUpscale(const uint32_t *src240x160,
         colorPlaneG_.ptr, colorPlaneB_.ptr);
     const auto t1 = std::chrono::steady_clock::now();
     Core::Accel::recordOpTime(
-        Core::Accel::getActiveBackend(), false,
+        backend, false,
         static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0)
                 .count()));
@@ -606,16 +1167,36 @@ void PPU::postProcessAndUpscale(const uint32_t *src240x160,
 
   ensureScaleBuffers(dstW, dstH, filter);
 
-  const Core::Accel::Backend backend = Core::Accel::getActiveBackend();
-  Core::Accel::separableConv2D(backend, 160, 240, dstH, dstW, workR,
-                               weightV_.ptr, weightH_.ptr, convScratch_.ptr,
-                               dstPlaneR_.ptr);
-  Core::Accel::separableConv2D(backend, 160, 240, dstH, dstW, workG,
-                               weightV_.ptr, weightH_.ptr, convScratch_.ptr,
-                               dstPlaneG_.ptr);
-  Core::Accel::separableConv2D(backend, 160, 240, dstH, dstW, workB,
-                               weightV_.ptr, weightH_.ptr, convScratch_.ptr,
-                               dstPlaneB_.ptr);
+  // 将 R/G/B 三平面按行水平拼接为 [160 x 720]，一次垂直 GEMM 完成全部 3 通道处理
+  float *concatSrc = amxConcatSrc_.ensure(static_cast<size_t>(160) * 720u);
+  float *concatScratch =
+      amxConcatScratch_.ensure(static_cast<size_t>(dstH) * 720u);
+  for (int y = 0; y < 160; ++y) {
+    float *dstRow = concatSrc + static_cast<size_t>(y) * 720u;
+    std::memcpy(dstRow + 0, workR + static_cast<size_t>(y) * 240u,
+                240u * sizeof(float));
+    std::memcpy(dstRow + 240, workG + static_cast<size_t>(y) * 240u,
+                240u * sizeof(float));
+    std::memcpy(dstRow + 480, workB + static_cast<size_t>(y) * 240u,
+                240u * sizeof(float));
+  }
+
+  const auto &ops = Core::Accel::getOps(backend);
+  const auto t0 = std::chrono::steady_clock::now();
+  ops.gemmFP32(dstH, 720, 160, weightV_.ptr, 160, concatSrc, 720, concatScratch,
+               720);
+  ops.gemmFP32(dstH, dstW, 240, concatScratch + 0, 720, weightH_.ptr, dstW,
+               dstPlaneR_.ptr, dstW);
+  ops.gemmFP32(dstH, dstW, 240, concatScratch + 240, 720, weightH_.ptr, dstW,
+               dstPlaneG_.ptr, dstW);
+  ops.gemmFP32(dstH, dstW, 240, concatScratch + 480, 720, weightH_.ptr, dstW,
+               dstPlaneB_.ptr, dstW);
+  const auto t1 = std::chrono::steady_clock::now();
+  Core::Accel::recordOpTime(
+      backend, true,
+      static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0)
+              .count()));
 
   packSoAToRGBA8888(dstPlaneR_.ptr, dstPlaneG_.ptr, dstPlaneB_.ptr, dstW, dstH,
                     dstRGBA, dstPixelStride);
@@ -695,52 +1276,60 @@ void PPU::buildScanlineWindowMask(int line, uint16_t dispcnt,
     const bool mapping1D = (dispcnt & IO::DISPCNT_OBJ_1D_MAP) != 0;
 
     for (uint16_t wIdx = 0; wIdx < rowOam.winCount; ++wIdx) {
-      const int i = rowOam.winIndices[wIdx];
-      const int off = i * 8;
-      const uint16_t attr0 = Bus::load16LE(&oam[off]);
-      const int objMode = (attr0 >> 8) & 0x3;
-      const int shape = (attr0 >> 14) & 0x3;
-
-      const uint16_t attr1 = Bus::load16LE(&oam[off + 2]);
-      const int size = (attr1 >> 14) & 0x3;
-      const int width = kObjSizes[shape][size][0];
-      const int height = kObjSizes[shape][size][1];
-      const bool isAffine = (objMode == 1 || objMode == 3);
-      const bool isDoubleSize = (objMode == 3);
-      const int boxW = isDoubleSize ? (width * 2) : width;
-      const int boxH = isDoubleSize ? (height * 2) : height;
-
-      int y = attr0 & 0xFF;
-      if (y >= 160)
-        y -= 256;
+      const DecodedObj &obj = decodedObjs_[rowOam.winIndices[wIdx]];
+      if (!obj.valid)
+        continue;
+      const int y = obj.y;
+      const int x = obj.x;
+      const int width = obj.width;
+      const int height = obj.height;
+      const int boxW = obj.boxW;
+      const int boxH = obj.boxH;
       if (line < y || line >= y + boxH)
         continue;
 
-      int x = attr1 & 0x1FF;
-      if (x >= 256)
-        x -= 512;
       const int colStart = std::max(0, -x);
       const int colEnd = std::min(boxW, 240 - x);
       if (colStart >= colEnd)
         continue;
 
-      const uint16_t attr2 = Bus::load16LE(&oam[off + 4]);
-      const int colorMode = (attr0 >> 13) & 1;
-      const int tileIndex = attr2 & 0x3FF;
+      const bool isAffine = (obj.objMode == 1 || obj.objMode == 3);
+      const int colorMode = obj.colorMode;
+      const int tileIndex = obj.tileIndex;
 
       if (!isAffine) {
-        const int hFlip = (attr1 >> 12) & 1;
-        const int vFlip = (attr1 >> 13) & 1;
-        const int spriteRow = vFlip ? (height - 1 - (line - y)) : (line - y);
+        const int spriteRow = obj.vFlip ? (height - 1 - (line - y)) : (line - y);
+        const int ty = spriteRow >> 3;
+        const int ly = spriteRow & 7;
+        const int tileStride = colorMode ? 2 : 1;
+        const int baseTile =
+            (colorMode && !mapping1D) ? (tileIndex & ~1) : tileIndex;
+        const int rowTileBase =
+            mapping1D ? (ty * (width >> 3) * tileStride) : (ty * 32);
+
         for (int col = colStart; col < colEnd; ++col) {
-          const int spriteCol = hFlip ? (width - 1 - col) : col;
-          if (sampleObjPixel(vram, spriteCol, spriteRow, width, tileIndex,
-                             colorMode, mapping1D) != 0) {
+          const int spriteCol = obj.hFlip ? (width - 1 - col) : col;
+          const int tx = spriteCol >> 3;
+          const int lx = spriteCol & 7;
+          const int curTile = (baseTile + rowTileBase + tx * tileStride) & 0x3FF;
+          uint8_t idx = 0;
+          if (colorMode == 0) {
+            const uint8_t b =
+                vram[0x10000u + static_cast<uint32_t>(curTile) * 32u +
+                     static_cast<uint32_t>(ly) * 4u +
+                     static_cast<uint32_t>(lx >> 1)];
+            idx = (lx & 1) ? ((b >> 4) & 0xFu) : (b & 0xFu);
+          } else {
+            idx = vram[0x10000u + static_cast<uint32_t>(curTile) * 32u +
+                       static_cast<uint32_t>(ly) * 8u +
+                       static_cast<uint32_t>(lx)];
+          }
+          if (idx != 0) {
             winMask[x + col] = objWinCtrl;
           }
         }
       } else {
-        const int affIdx = (attr1 >> 9) & 0x1F;
+        const int affIdx = obj.affIdx;
         const int32_t pa =
             static_cast<int16_t>(Bus::load16LE(&oam[affIdx * 32 + 6]));
         const int32_t pb =
@@ -827,6 +1416,69 @@ void PPU::resolveScanlineBlending(const LayeredScanline &ls, uint16_t bldcnt,
       static_cast<int16_t>(std::min(16, (bldalpha >> 8) & 0x1F));
   const int16_t evyReg = static_cast<int16_t>(std::min(16, bldy & 0x1F));
 
+  const Core::Accel::Backend backend = Core::Accel::getActiveBackend();
+  const bool useDirectIntBlend = (backend == Core::Accel::Backend::Auto ||
+                                  backend == Core::Accel::Backend::NEON ||
+                                  backend == Core::Accel::Backend::Scalar);
+
+  if (useDirectIntBlend) {
+    bool anyBlend = false;
+    for (int x = 0; x < 240; ++x) {
+      const uint32_t tc = ls.topColor[x];
+      const bool allowEffect = !winMask || ((winMask[x] & 0x20u) != 0);
+      const bool semiHit = ls.topSemiObj[x] && ((ls.botLayer[x] & target2) != 0);
+      if (semiHit ||
+          (allowEffect && bldMode == 1 && ((ls.topLayer[x] & target1) != 0) &&
+           ((ls.botLayer[x] & target2) != 0))) {
+        anyBlend = true;
+        const uint32_t bc = ls.botColor[x];
+        const int32_t tr = static_cast<int32_t>(tc & 0xFFu);
+        const int32_t tg = static_cast<int32_t>((tc >> 8) & 0xFFu);
+        const int32_t tb = static_cast<int32_t>((tc >> 16) & 0xFFu);
+        const int32_t br = static_cast<int32_t>(bc & 0xFFu);
+        const int32_t bg = static_cast<int32_t>((bc >> 8) & 0xFFu);
+        const int32_t bb = static_cast<int32_t>((bc >> 16) & 0xFFu);
+        const uint32_t r = static_cast<uint32_t>(
+            std::clamp((tr * evaReg + br * evbReg) >> 4, 0, 255));
+        const uint32_t g = static_cast<uint32_t>(
+            std::clamp((tg * evaReg + bg * evbReg) >> 4, 0, 255));
+        const uint32_t b = static_cast<uint32_t>(
+            std::clamp((tb * evaReg + bb * evbReg) >> 4, 0, 255));
+        buffer[x] = 0xFF000000u | (b << 16) | (g << 8) | r;
+      } else if (allowEffect && bldMode == 2 &&
+                 ((ls.topLayer[x] & target1) != 0)) {
+        anyBlend = true;
+        const int32_t tr = static_cast<int32_t>(tc & 0xFFu);
+        const int32_t tg = static_cast<int32_t>((tc >> 8) & 0xFFu);
+        const int32_t tb = static_cast<int32_t>((tc >> 16) & 0xFFu);
+        const int32_t eva = 16 - evyReg;
+        const int32_t whiteTerm = 255 * evyReg;
+        const uint32_t r = static_cast<uint32_t>(
+            std::clamp((tr * eva + whiteTerm) >> 4, 0, 255));
+        const uint32_t g = static_cast<uint32_t>(
+            std::clamp((tg * eva + whiteTerm) >> 4, 0, 255));
+        const uint32_t b = static_cast<uint32_t>(
+            std::clamp((tb * eva + whiteTerm) >> 4, 0, 255));
+        buffer[x] = 0xFF000000u | (b << 16) | (g << 8) | r;
+      } else if (allowEffect && bldMode == 3 &&
+                 ((ls.topLayer[x] & target1) != 0)) {
+        anyBlend = true;
+        const int32_t tr = static_cast<int32_t>(tc & 0xFFu);
+        const int32_t tg = static_cast<int32_t>((tc >> 8) & 0xFFu);
+        const int32_t tb = static_cast<int32_t>((tc >> 16) & 0xFFu);
+        const int32_t eva = 16 - evyReg;
+        const uint32_t r = static_cast<uint32_t>(std::clamp((tr * eva) >> 4, 0, 255));
+        const uint32_t g = static_cast<uint32_t>(std::clamp((tg * eva) >> 4, 0, 255));
+        const uint32_t b = static_cast<uint32_t>(std::clamp((tb * eva) >> 4, 0, 255));
+        buffer[x] = 0xFF000000u | (b << 16) | (g << 8) | r;
+      } else {
+        buffer[x] = tc;
+      }
+    }
+    (void)anyBlend;
+    return;
+  }
+
   alignas(64) int16_t topCh[720];
   alignas(64) int16_t botCh[720];
   alignas(64) int16_t evaCh[720];
@@ -843,9 +1495,7 @@ void PPU::resolveScanlineBlending(const LayeredScanline &ls, uint16_t bldcnt,
     int16_t br = 0, bg = 0, bb = 0;
     int16_t eva = 16, evb = 0;
 
-    // 检查当前像素所在窗口是否允许颜色特殊效果（bit 5）
     const bool allowEffect = !winMask || ((winMask[x] & 0x20u) != 0);
-    // 硬件优先级规则：半透明 OBJ + 2nd Target 优先于 BLDCNT 其他特殊效果（且即使窗口禁用特效也强制半透明混合）
     const bool semiHit = ls.topSemiObj[x] && ((ls.botLayer[x] & target2) != 0);
     if (semiHit ||
         (allowEffect && bldMode == 1 && ((ls.topLayer[x] & target1) != 0) &&
@@ -883,15 +1533,8 @@ void PPU::resolveScanlineBlending(const LayeredScanline &ls, uint16_t bldcnt,
     evbCh[base + 2] = evb;
   }
 
-  const auto t0 = std::chrono::steady_clock::now();
   Core::Accel::getActiveOps().blendLayersAlpha(720, topCh, botCh, evaCh, evbCh,
                                                outCh);
-  const auto t1 = std::chrono::steady_clock::now();
-  Core::Accel::recordOpTime(
-      Core::Accel::getActiveBackend(), false,
-      static_cast<uint64_t>(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0)
-              .count()));
 
   for (int x = 0; x < 240; ++x) {
     const int base = x * 3;
@@ -918,6 +1561,12 @@ void PPU::renderScanline(int line, uint32_t *buffer) {
   ScanlineState &st = scanlines_[line];
   st.dispcnt = dispcnt;
   st.bldcnt = bldcnt;
+
+  // Forced Blank (DISPCNT bit 7)：LCD 关闭时硬件输出纯白像素
+  if ((dispcnt & 0x0080u) != 0) {
+    std::fill_n(buffer, 240, 0xFFFFFFFFu);
+    return;
+  }
 
   const bool needBlending =
       (bldMode != 0) || hasSemiTransparentObjOnLine(line, dispcnt);
@@ -1117,7 +1766,12 @@ void PPU::renderScanline(int line, uint32_t *buffer) {
     }
   }
 
-  resolveScanlineBlending(ls, bldcnt, bldalpha, bldy, winMask, buffer);
+  if (needBlending) {
+    resolveScanlineBlending(ls, bldcnt, bldalpha, bldy, winMask, buffer);
+  } else {
+    // 仅启用窗口但无混合时跳过色彩混合与 720 通道拆包
+    std::memcpy(buffer, ls.topColor, 240u * sizeof(uint32_t));
+  }
 }
 
 void PPU::renderAffineBackgroundLayer(int line, uint32_t *buffer,
@@ -1151,6 +1805,29 @@ void PPU::renderAffineBackgroundLayer(int line, uint32_t *buffer,
   int32_t refY = static_cast<int32_t>(bus->readIO32Direct(refYOffset));
   refY = (refY << 4) >> 4;
 
+  const uint8_t affDirty = bus->consumeBgAffineRefDirty();
+  int32_t &intXRef = (bgIndex == 2) ? bg2IntX_ : bg3IntX_;
+  int32_t &intYRef = (bgIndex == 2) ? bg2IntY_ : bg3IntY_;
+  int &lastLineRef = (bgIndex == 2) ? lastBg2Line_ : lastBg3Line_;
+  const uint8_t xDirtyBit = (bgIndex == 2) ? 0x01u : 0x04u;
+  const uint8_t yDirtyBit = (bgIndex == 2) ? 0x02u : 0x08u;
+
+  if (line == 0 || (affDirty & xDirtyBit) != 0 || lastLineRef != line - 1) {
+    intXRef = (line == 0 || (affDirty & xDirtyBit) != 0)
+                  ? refX
+                  : (refX + static_cast<int32_t>(rawPb) * line);
+  } else {
+    intXRef += rawPb;
+  }
+  if (line == 0 || (affDirty & yDirtyBit) != 0 || lastLineRef != line - 1) {
+    intYRef = (line == 0 || (affDirty & yDirtyBit) != 0)
+                  ? refY
+                  : (refY + static_cast<int32_t>(rawPd) * line);
+  } else {
+    intYRef += rawPd;
+  }
+  lastLineRef = line;
+
   // 保存到扫描线快照供批处理仿射网格接口读取
   ScanlineState &st = scanlines_[line];
   if (bgIndex == 2) {
@@ -1158,30 +1835,35 @@ void PPU::renderAffineBackgroundLayer(int line, uint32_t *buffer,
     st.bg2pb = rawPb;
     st.bg2pc = rawPc;
     st.bg2pd = rawPd;
-    st.bg2x = refX;
-    st.bg2y = refY;
+    st.bg2x = intXRef - static_cast<int32_t>(rawPb) * line;
+    st.bg2y = intYRef - static_cast<int32_t>(rawPd) * line;
   } else {
     st.bg3pa = rawPa;
     st.bg3pb = rawPb;
     st.bg3pc = rawPc;
     st.bg3pd = rawPd;
-    st.bg3x = refX;
-    st.bg3y = refY;
+    st.bg3x = intXRef - static_cast<int32_t>(rawPb) * line;
+    st.bg3y = intYRef - static_cast<int32_t>(rawPd) * line;
   }
 
-  int32_t curX = refX + static_cast<int32_t>(rawPb) * line;
-  int32_t curY = refY + static_cast<int32_t>(rawPd) * line;
+  int32_t curX = intXRef;
+  int32_t curY = intYRef;
 
-  // 若启用环绕则提前对 20.8 定点数取模，确保后续浮点坐标处于 [0, 1024) 精确范围
+  // 若启用环绕则提前对 20.8 定点数取模
   if (wrap) {
     const int32_t fixedMask = (size << 8) - 1;
     curX &= fixedMask;
     curY &= fixedMask;
   }
 
-  const bool useAccelGrid =
-      wrap || (std::abs(curX) < (1 << 22) && std::abs(curY) < (1 << 22));
-  if (useAccelGrid) {
+  const Core::Accel::Backend activeBackend = Core::Accel::getActiveBackend();
+  const bool useDirectFixed =
+      (activeBackend == Core::Accel::Backend::Auto ||
+       activeBackend == Core::Accel::Backend::NEON ||
+       activeBackend == Core::Accel::Backend::Scalar);
+
+  if (!useDirectFixed &&
+      (wrap || (std::abs(curX) < (1 << 22) && std::abs(curY) < (1 << 22)))) {
     const float inv256 = 1.0f / 256.0f;
     const float paF = static_cast<float>(rawPa) * inv256;
     const float pcF = static_cast<float>(rawPc) * inv256;
@@ -1220,7 +1902,7 @@ void PPU::renderAffineBackgroundLayer(int line, uint32_t *buffer,
     return;
   }
 
-  // 极端越界坐标整数回退
+  // 直接 20.8 定点数逐像素递推（免除单行函数指针调度且 100% 精确）
   const int32_t pa = rawPa;
   const int32_t pc = rawPc;
   for (int x = 0; x < 240; ++x) {
@@ -1228,8 +1910,11 @@ void PPU::renderAffineBackgroundLayer(int line, uint32_t *buffer,
     int texY = curY >> 8;
     curX += pa;
     curY += pc;
-    if (static_cast<uint32_t>(texX) >= static_cast<uint32_t>(size) ||
-        static_cast<uint32_t>(texY) >= static_cast<uint32_t>(size)) {
+    if (wrap) {
+      texX &= sizeMask;
+      texY &= sizeMask;
+    } else if (static_cast<uint32_t>(texX) >= static_cast<uint32_t>(size) ||
+               static_cast<uint32_t>(texY) >= static_cast<uint32_t>(size)) {
       continue;
     }
     if (prioBuf[x] <= myCode)
@@ -1281,34 +1966,62 @@ void PPU::renderAffineBackgroundLayerLayered(int line, LayeredScanline &ls,
   int32_t refY = static_cast<int32_t>(bus->readIO32Direct(refYOffset));
   refY = (refY << 4) >> 4;
 
+  const uint8_t affDirty = bus->consumeBgAffineRefDirty();
+  int32_t &intXRef = (bgIndex == 2) ? bg2IntX_ : bg3IntX_;
+  int32_t &intYRef = (bgIndex == 2) ? bg2IntY_ : bg3IntY_;
+  int &lastLineRef = (bgIndex == 2) ? lastBg2Line_ : lastBg3Line_;
+  const uint8_t xDirtyBit = (bgIndex == 2) ? 0x01u : 0x04u;
+  const uint8_t yDirtyBit = (bgIndex == 2) ? 0x02u : 0x08u;
+
+  if (line == 0 || (affDirty & xDirtyBit) != 0 || lastLineRef != line - 1) {
+    intXRef = (line == 0 || (affDirty & xDirtyBit) != 0)
+                  ? refX
+                  : (refX + static_cast<int32_t>(rawPb) * line);
+  } else {
+    intXRef += rawPb;
+  }
+  if (line == 0 || (affDirty & yDirtyBit) != 0 || lastLineRef != line - 1) {
+    intYRef = (line == 0 || (affDirty & yDirtyBit) != 0)
+                  ? refY
+                  : (refY + static_cast<int32_t>(rawPd) * line);
+  } else {
+    intYRef += rawPd;
+  }
+  lastLineRef = line;
+
   ScanlineState &st = scanlines_[line];
   if (bgIndex == 2) {
     st.bg2pa = rawPa;
     st.bg2pb = rawPb;
     st.bg2pc = rawPc;
     st.bg2pd = rawPd;
-    st.bg2x = refX;
-    st.bg2y = refY;
+    st.bg2x = intXRef - static_cast<int32_t>(rawPb) * line;
+    st.bg2y = intYRef - static_cast<int32_t>(rawPd) * line;
   } else {
     st.bg3pa = rawPa;
     st.bg3pb = rawPb;
     st.bg3pc = rawPc;
     st.bg3pd = rawPd;
-    st.bg3x = refX;
-    st.bg3y = refY;
+    st.bg3x = intXRef - static_cast<int32_t>(rawPb) * line;
+    st.bg3y = intYRef - static_cast<int32_t>(rawPd) * line;
   }
 
-  int32_t curX = refX + static_cast<int32_t>(rawPb) * line;
-  int32_t curY = refY + static_cast<int32_t>(rawPd) * line;
+  int32_t curX = intXRef;
+  int32_t curY = intYRef;
   if (wrap) {
     const int32_t fixedMask = (size << 8) - 1;
     curX &= fixedMask;
     curY &= fixedMask;
   }
 
-  const bool useAccelGrid =
-      wrap || (std::abs(curX) < (1 << 22) && std::abs(curY) < (1 << 22));
-  if (useAccelGrid) {
+  const Core::Accel::Backend activeBackend = Core::Accel::getActiveBackend();
+  const bool useDirectFixed =
+      (activeBackend == Core::Accel::Backend::Auto ||
+       activeBackend == Core::Accel::Backend::NEON ||
+       activeBackend == Core::Accel::Backend::Scalar);
+
+  if (!useDirectFixed &&
+      (wrap || (std::abs(curX) < (1 << 22) && std::abs(curY) < (1 << 22)))) {
     const float inv256 = 1.0f / 256.0f;
     const float paF = static_cast<float>(rawPa) * inv256;
     const float pcF = static_cast<float>(rawPc) * inv256;
@@ -1423,16 +2136,30 @@ void PPU::renderBackgroundLayer(int line, uint32_t *buffer, uint8_t *prioBuf,
       const uint32_t rowOffset =
           tileOffsetBase + static_cast<uint32_t>(tileIndex) * 32u +
           static_cast<uint32_t>(ty) * 4u;
+      const uint32_t rowData = Bus::load32LE(&vram[rowOffset]);
+      if (rowData == 0u) {
+        x += count;
+        continue;
+      }
       const uint32_t *palBank = &palCache32_[paletteBank * 16];
-
-      for (int k = 0; k < count; ++k, ++x, lx += lxStep) {
-        if (prioBuf[x] <= myCode)
-          continue;
-        uint8_t byte = vram[rowOffset + (lx >> 1)];
-        uint8_t index = (lx & 1) ? ((byte >> 4) & 0xFu) : (byte & 0xFu);
-        if (index != 0) {
-          buffer[x] = palBank[index];
-          prioBuf[x] = myCode;
+      // 非混合普通 BG 由后向前绘制，像素必然覆盖较低优先级 BG 或 Backdrop，免去 prioBuf 判断
+      if (count == 8 && !hFlip) {
+        for (int k = 0; k < 8; ++k) {
+          const uint8_t idx = static_cast<uint8_t>((rowData >> (k * 4)) & 0xFu);
+          if (idx != 0u) {
+            buffer[x + k] = palBank[idx];
+            prioBuf[x + k] = myCode;
+          }
+        }
+        x += 8;
+      } else {
+        for (int k = 0; k < count; ++k, ++x, lx += lxStep) {
+          const uint8_t idx =
+              static_cast<uint8_t>((rowData >> (lx * 4)) & 0xFu);
+          if (idx != 0u) {
+            buffer[x] = palBank[idx];
+            prioBuf[x] = myCode;
+          }
         }
       }
     } else {
@@ -1441,8 +2168,6 @@ void PPU::renderBackgroundLayer(int line, uint32_t *buffer, uint8_t *prioBuf,
           static_cast<uint32_t>(ty) * 8u;
 
       for (int k = 0; k < count; ++k, ++x, lx += lxStep) {
-        if (prioBuf[x] <= myCode)
-          continue;
         uint8_t index = vram[rowOffset + lx];
         if (index != 0) {
           buffer[x] = palCache32_[index];
@@ -1521,6 +2246,11 @@ void PPU::renderBackgroundLayerLayered(int line, LayeredScanline &ls,
       const uint32_t rowOffset =
           tileOffsetBase + static_cast<uint32_t>(tileIndex) * 32u +
           static_cast<uint32_t>(ty) * 4u;
+      const uint32_t rowData = Bus::load32LE(&vram[rowOffset]);
+      if (rowData == 0u) {
+        x += count;
+        continue;
+      }
       const uint32_t *palBank = &palCache32_[paletteBank * 16];
 
       for (int k = 0; k < count; ++k, ++x, lx += lxStep) {
@@ -1528,8 +2258,8 @@ void PPU::renderBackgroundLayerLayered(int line, LayeredScanline &ls,
           continue;
         if (ls.botOrder[x] <= myOrder)
           continue;
-        uint8_t byte = vram[rowOffset + (lx >> 1)];
-        uint8_t index = (lx & 1) ? ((byte >> 4) & 0xFu) : (byte & 0xFu);
+        const uint8_t index =
+            static_cast<uint8_t>((rowData >> (lx * 4)) & 0xFu);
         if (index != 0) {
           pushLayeredPixel(ls, x, palBank[index], myOrder, layerBit, 0);
         }
@@ -1568,75 +2298,71 @@ void PPU::renderSprites(int line, uint32_t *buffer, uint8_t *prioBuf,
   const bool mapping1D = (dispcnt & IO::DISPCNT_OBJ_1D_MAP) != 0;
 
   for (uint16_t idx = 0; idx < rowOam.count; idx++) {
-    const int i = rowOam.indices[idx];
-    int oamOffset = i * 8;
-    uint16_t attr0 = Bus::load16LE(&oam[oamOffset]);
-    int objMode = (attr0 >> 8) & 0x3;
-    int gfxMode = (attr0 >> 10) & 0x3;
-    // 防御性校验（行索引表已排除隐藏和遮罩精灵）
-    if (objMode == 2 || gfxMode >= 2)
+    const DecodedObj &obj = decodedObjs_[rowOam.indices[idx]];
+    if (!obj.valid || obj.objMode == 2 || obj.gfxMode >= 2)
       continue;
 
-    int shape = (attr0 >> 14) & 0x3;
-    if (shape == 3)
-      continue;
-
-    uint16_t attr1 = Bus::load16LE(&oam[oamOffset + 2]);
-    int size = (attr1 >> 14) & 0x3;
-    int width = kObjSizes[shape][size][0];
-    int height = kObjSizes[shape][size][1];
-    const bool isAffine = (objMode == 1 || objMode == 3);
-    const bool isDoubleSize = (objMode == 3);
-    const int boxW = isDoubleSize ? (width * 2) : width;
-    const int boxH = isDoubleSize ? (height * 2) : height;
-
-    int y = attr0 & 0xFF;
-    if (y >= 160)
-      y -= 256;
+    const int width = obj.width;
+    const int height = obj.height;
+    const bool isAffine = (obj.objMode == 1 || obj.objMode == 3);
+    const int boxW = obj.boxW;
+    const int boxH = obj.boxH;
+    const int y = obj.y;
     if (line < y || line >= y + boxH)
       continue;
 
-    int x = attr1 & 0x1FF;
-    if (x >= 256)
-      x -= 512;
-    int colStart = std::max(0, -x);
-    int colEnd = std::min(boxW, 240 - x);
+    const int x = obj.x;
+    const int colStart = std::max(0, -x);
+    const int colEnd = std::min(boxW, 240 - x);
     if (colStart >= colEnd)
       continue;
 
-    uint16_t attr2 = Bus::load16LE(&oam[oamOffset + 4]);
-    int priority = (attr2 >> 10) & 0x3;
-    uint8_t myCode = static_cast<uint8_t>(priority << 1);
-
-    int colorMode = (attr0 >> 13) & 1;
-    int tileIndex = attr2 & 0x3FF;
-    int paletteBank = (attr2 >> 12) & 0xF;
+    const uint8_t myCode = static_cast<uint8_t>(obj.priority << 1);
+    const int colorMode = obj.colorMode;
+    const int tileIndex = obj.tileIndex;
     const uint32_t *objPal =
-        colorMode ? &palCache32_[256] : &palCache32_[256 + paletteBank * 16];
+        colorMode ? &palCache32_[256]
+                  : &palCache32_[256 + obj.paletteBank * 16];
 
     if (!isAffine) {
-      int horizontalFlip = (attr1 >> 12) & 1;
-      int verticalFlip = (attr1 >> 13) & 1;
-      int spriteRow = line - y;
-      if (verticalFlip)
-        spriteRow = height - 1 - spriteRow;
+      const int spriteRow = obj.vFlip ? (height - 1 - (line - y)) : (line - y);
+      const int ty = spriteRow >> 3;
+      const int ly = spriteRow & 7;
+      const int tileStride = colorMode ? 2 : 1;
+      const int baseTile =
+          (colorMode && !mapping1D) ? (tileIndex & ~1) : tileIndex;
+      const int rowTileBase =
+          mapping1D ? (ty * (width >> 3) * tileStride) : (ty * 32);
 
       for (int col = colStart; col < colEnd; col++) {
-        int screenX = x + col;
+        const int screenX = x + col;
         if (prioBuf[screenX] <= myCode)
           continue;
 
-        int spriteCol = horizontalFlip ? (width - 1 - col) : col;
-        uint8_t index = sampleObjPixel(vram, spriteCol, spriteRow, width,
-                                       tileIndex, colorMode, mapping1D);
+        const int spriteCol = obj.hFlip ? (width - 1 - col) : col;
+        const int tx = spriteCol >> 3;
+        const int lx = spriteCol & 7;
+        const int curTile = (baseTile + rowTileBase + tx * tileStride) & 0x3FF;
+        uint8_t index = 0;
+        if (colorMode == 0) {
+          const uint8_t byte =
+              vram[0x10000u + static_cast<uint32_t>(curTile) * 32u +
+                   static_cast<uint32_t>(ly) * 4u +
+                   static_cast<uint32_t>(lx >> 1)];
+          index = (lx & 1) ? ((byte >> 4) & 0xFu) : (byte & 0xFu);
+        } else {
+          index = vram[0x10000u + static_cast<uint32_t>(curTile) * 32u +
+                       static_cast<uint32_t>(ly) * 8u +
+                       static_cast<uint32_t>(lx)];
+        }
         if (index != 0) {
           buffer[screenX] = objPal[index];
           prioBuf[screenX] = myCode;
         }
       }
     } else {
-      // 仿射模式下 attr1[13:9] 为 5-bit 矩阵索引，绝不可误读为 hFlip/vFlip
-      const int affIdx = (attr1 >> 9) & 0x1F;
+      // 仿射模式下使用预解码 5-bit 矩阵索引，绝不可误读为 hFlip/vFlip
+      const int affIdx = obj.affIdx;
       const int32_t pa =
           static_cast<int16_t>(Bus::load16LE(&oam[affIdx * 32 + 6]));
       const int32_t pb =
@@ -1651,7 +2377,7 @@ void PPU::renderSprites(int line, uint32_t *buffer, uint8_t *prioBuf,
       int32_t fy = pc * (colStart - (boxW >> 1)) + pd * dy + (height << 7);
 
       for (int col = colStart; col < colEnd; col++, fx += pa, fy += pc) {
-        int screenX = x + col;
+        const int screenX = x + col;
         if (prioBuf[screenX] <= myCode)
           continue;
 
@@ -1661,8 +2387,8 @@ void PPU::renderSprites(int line, uint32_t *buffer, uint8_t *prioBuf,
             static_cast<uint32_t>(spriteRow) >= static_cast<uint32_t>(height))
           continue;
 
-        uint8_t index = sampleObjPixel(vram, spriteCol, spriteRow, width,
-                                       tileIndex, colorMode, mapping1D);
+        const uint8_t index = sampleObjPixel(vram, spriteCol, spriteRow, width,
+                                             tileIndex, colorMode, mapping1D);
         if (index != 0) {
           buffer[screenX] = objPal[index];
           prioBuf[screenX] = myCode;
@@ -1694,72 +2420,68 @@ void PPU::renderSpritesLayered(int line, LayeredScanline &ls, uint16_t dispcnt,
   const bool mapping1D = (dispcnt & IO::DISPCNT_OBJ_1D_MAP) != 0;
 
   for (uint16_t idx = 0; idx < rowOam.count; idx++) {
-    const int i = rowOam.indices[idx];
-    int oamOffset = i * 8;
-    uint16_t attr0 = Bus::load16LE(&oam[oamOffset]);
-    int objMode = (attr0 >> 8) & 0x3;
-    int gfxMode = (attr0 >> 10) & 0x3;
-    // 防御性校验（行索引表已排除 objMode == 2 与 gfxMode >= 2）
-    if (objMode == 2 || gfxMode >= 2)
+    const DecodedObj &obj = decodedObjs_[rowOam.indices[idx]];
+    if (!obj.valid || obj.objMode == 2 || obj.gfxMode >= 2)
       continue;
 
-    int shape = (attr0 >> 14) & 0x3;
-    if (shape == 3)
+    if (limitBgPriority && obj.priority > maxBgPriority)
       continue;
 
-    uint16_t attr1 = Bus::load16LE(&oam[oamOffset + 2]);
-    int size = (attr1 >> 14) & 0x3;
-    int width = kObjSizes[shape][size][0];
-    int height = kObjSizes[shape][size][1];
-    const bool isAffine = (objMode == 1 || objMode == 3);
-    const bool isDoubleSize = (objMode == 3);
-    const int boxW = isDoubleSize ? (width * 2) : width;
-    const int boxH = isDoubleSize ? (height * 2) : height;
-
-    int y = attr0 & 0xFF;
-    if (y >= 160)
-      y -= 256;
+    const int width = obj.width;
+    const int height = obj.height;
+    const bool isAffine = (obj.objMode == 1 || obj.objMode == 3);
+    const int boxW = obj.boxW;
+    const int boxH = obj.boxH;
+    const int y = obj.y;
     if (line < y || line >= y + boxH)
       continue;
 
-    int x = attr1 & 0x1FF;
-    if (x >= 256)
-      x -= 512;
-    int colStart = std::max(0, -x);
-    int colEnd = std::min(boxW, 240 - x);
+    const int x = obj.x;
+    const int colStart = std::max(0, -x);
+    const int colEnd = std::min(boxW, 240 - x);
     if (colStart >= colEnd)
       continue;
 
-    uint16_t attr2 = Bus::load16LE(&oam[oamOffset + 4]);
-    int priority = (attr2 >> 10) & 0x3;
-    if (limitBgPriority && priority > maxBgPriority)
-      continue;
-
-    uint8_t myOrder = static_cast<uint8_t>(priority << 3);
-    const uint8_t isSemi = (gfxMode == 1) ? 1u : 0u;
-
-    int colorMode = (attr0 >> 13) & 1;
-    int tileIndex = attr2 & 0x3FF;
-    int paletteBank = (attr2 >> 12) & 0xF;
+    const uint8_t myOrder = static_cast<uint8_t>(obj.priority << 3);
+    const uint8_t isSemi = (obj.gfxMode == 1) ? 1u : 0u;
+    const int colorMode = obj.colorMode;
+    const int tileIndex = obj.tileIndex;
     const uint32_t *objPal =
-        colorMode ? &palCache32_[256] : &palCache32_[256 + paletteBank * 16];
+        colorMode ? &palCache32_[256]
+                  : &palCache32_[256 + obj.paletteBank * 16];
 
     if (!isAffine) {
-      int horizontalFlip = (attr1 >> 12) & 1;
-      int verticalFlip = (attr1 >> 13) & 1;
-      int spriteRow = line - y;
-      if (verticalFlip)
-        spriteRow = height - 1 - spriteRow;
+      const int spriteRow = obj.vFlip ? (height - 1 - (line - y)) : (line - y);
+      const int ty = spriteRow >> 3;
+      const int ly = spriteRow & 7;
+      const int tileStride = colorMode ? 2 : 1;
+      const int baseTile =
+          (colorMode && !mapping1D) ? (tileIndex & ~1) : tileIndex;
+      const int rowTileBase =
+          mapping1D ? (ty * (width >> 3) * tileStride) : (ty * 32);
 
       for (int col = colStart; col < colEnd; col++) {
-        int screenX = x + col;
+        const int screenX = x + col;
         // 同优先级先出现的 OAM 序号更小者优先
         if (objOrder[screenX] <= myOrder)
           continue;
 
-        int spriteCol = horizontalFlip ? (width - 1 - col) : col;
-        uint8_t index = sampleObjPixel(vram, spriteCol, spriteRow, width,
-                                       tileIndex, colorMode, mapping1D);
+        const int spriteCol = obj.hFlip ? (width - 1 - col) : col;
+        const int tx = spriteCol >> 3;
+        const int lx = spriteCol & 7;
+        const int curTile = (baseTile + rowTileBase + tx * tileStride) & 0x3FF;
+        uint8_t index = 0;
+        if (colorMode == 0) {
+          const uint8_t byte =
+              vram[0x10000u + static_cast<uint32_t>(curTile) * 32u +
+                   static_cast<uint32_t>(ly) * 4u +
+                   static_cast<uint32_t>(lx >> 1)];
+          index = (lx & 1) ? ((byte >> 4) & 0xFu) : (byte & 0xFu);
+        } else {
+          index = vram[0x10000u + static_cast<uint32_t>(curTile) * 32u +
+                       static_cast<uint32_t>(ly) * 8u +
+                       static_cast<uint32_t>(lx)];
+        }
         if (index != 0) {
           objColor[screenX] = objPal[index];
           objOrder[screenX] = myOrder;
@@ -1767,8 +2489,8 @@ void PPU::renderSpritesLayered(int line, LayeredScanline &ls, uint16_t dispcnt,
         }
       }
     } else {
-      // 仿射模式读取 OAM 仿射矩阵（attr1[13:9]），禁用翻转标志
-      const int affIdx = (attr1 >> 9) & 0x1F;
+      // 仿射模式读取 OAM 仿射矩阵索引
+      const int affIdx = obj.affIdx;
       const int32_t pa =
           static_cast<int16_t>(Bus::load16LE(&oam[affIdx * 32 + 6]));
       const int32_t pb =
@@ -1783,7 +2505,7 @@ void PPU::renderSpritesLayered(int line, LayeredScanline &ls, uint16_t dispcnt,
       int32_t fy = pc * (colStart - (boxW >> 1)) + pd * dy + (height << 7);
 
       for (int col = colStart; col < colEnd; col++, fx += pa, fy += pc) {
-        int screenX = x + col;
+        const int screenX = x + col;
         if (objOrder[screenX] <= myOrder)
           continue;
 
@@ -1793,8 +2515,8 @@ void PPU::renderSpritesLayered(int line, LayeredScanline &ls, uint16_t dispcnt,
             static_cast<uint32_t>(spriteRow) >= static_cast<uint32_t>(height))
           continue;
 
-        uint8_t index = sampleObjPixel(vram, spriteCol, spriteRow, width,
-                                       tileIndex, colorMode, mapping1D);
+        const uint8_t index = sampleObjPixel(vram, spriteCol, spriteRow, width,
+                                             tileIndex, colorMode, mapping1D);
         if (index != 0) {
           objColor[screenX] = objPal[index];
           objOrder[screenX] = myOrder;

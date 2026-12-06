@@ -17,7 +17,8 @@ namespace Core::Accel {
   __asm__ volatile("nop\n\tnop\n\tnop\n\t.word 0x00201221" ::: "memory");
 }
 
-#define GBA_DEFINE_AMX_OP(name, op)                                            \
+// 访存类 AMX 指令（ld/st）：保留 "memory" clobber 保证内存读写序
+#define GBA_DEFINE_AMX_MEM_OP(name, op)                                        \
   [[gnu::always_inline]] inline void name(uint64_t operand) {                  \
     register uint64_t x8 __asm__("x8") = operand;                              \
     __asm__ volatile(".word (0x00201000 | ((" #op ") << 5) | 8)"               \
@@ -26,17 +27,27 @@ namespace Core::Accel {
                      : "memory");                                              \
   }
 
-GBA_DEFINE_AMX_OP(amx_ldx, 0)
-GBA_DEFINE_AMX_OP(amx_ldy, 1)
-GBA_DEFINE_AMX_OP(amx_stx, 2)
-GBA_DEFINE_AMX_OP(amx_sty, 3)
-GBA_DEFINE_AMX_OP(amx_ldz, 4)
-GBA_DEFINE_AMX_OP(amx_stz, 5)
-GBA_DEFINE_AMX_OP(amx_fma32, 12)
-GBA_DEFINE_AMX_OP(amx_mac16, 14)
-GBA_DEFINE_AMX_OP(amx_fma16, 15)
+// 计算类 AMX 指令（fma/mac）：仅读写隐式片上寄存器，不污染通用内存，免除循环变量 spill
+#define GBA_DEFINE_AMX_ALU_OP(name, op)                                        \
+  [[gnu::always_inline]] inline void name(uint64_t operand) {                  \
+    register uint64_t x8 __asm__("x8") = operand;                              \
+    __asm__ volatile(".word (0x00201000 | ((" #op ") << 5) | 8)"               \
+                     :                                                         \
+                     : "r"(x8));                                               \
+  }
 
-#undef GBA_DEFINE_AMX_OP
+GBA_DEFINE_AMX_MEM_OP(amx_ldx, 0)
+GBA_DEFINE_AMX_MEM_OP(amx_ldy, 1)
+GBA_DEFINE_AMX_MEM_OP(amx_stx, 2)
+GBA_DEFINE_AMX_MEM_OP(amx_sty, 3)
+GBA_DEFINE_AMX_MEM_OP(amx_ldz, 4)
+GBA_DEFINE_AMX_MEM_OP(amx_stz, 5)
+GBA_DEFINE_AMX_ALU_OP(amx_fma32, 12)
+GBA_DEFINE_AMX_ALU_OP(amx_mac16, 14)
+GBA_DEFINE_AMX_ALU_OP(amx_fma16, 15)
+
+#undef GBA_DEFINE_AMX_MEM_OP
+#undef GBA_DEFINE_AMX_ALU_OP
 
 // 构造 LDX/LDY/STX/STY 操作数（单寄存器需 64B 对齐；pair=true 时连续读写两个寄存器 128B，需 128B 对齐）
 [[gnu::always_inline]] inline uint64_t

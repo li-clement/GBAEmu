@@ -20,7 +20,7 @@ BENCH_ACCEL_OBJ := $(BUILD_DIR)/test/BenchAccel.o
 BENCH_REPORT_OBJ := $(BUILD_DIR)/test/BenchReport.o
 TARGET := $(BIN_DIR)/GBAEmu
 
-.PHONY: all check test bench bench-accel bench-report clean run directories
+.PHONY: all check test bench bench-accel bench-report pgo clean run directories
 
 all: directories $(TARGET)
 
@@ -93,6 +93,23 @@ $(BUILD_DIR)/platform/%.o: $(SRC_DIR)/platform/%.mm
 clean:
 	@test -n "$(BUILD_DIR)" && test -n "$(BIN_DIR)"
 	@rm -rf $(BUILD_DIR) $(BIN_DIR)
+
+pgo:
+	@echo "=== Step 1: 构建 PGO 插桩采样程序 ==="
+	@$(MAKE) clean
+	@$(MAKE) directories $(BUILD_DIR)/BenchCore $(BUILD_DIR)/BenchReport \
+		CXXFLAGS="$(CXXFLAGS) -fprofile-instr-generate" \
+		LDFLAGS="$(LDFLAGS) -fprofile-instr-generate"
+	@echo "=== Step 2: 采集热点运行期剖面数据 ==="
+	@LLVM_PROFILE_FILE="$(BUILD_DIR)/core-%p.profraw" $(BUILD_DIR)/BenchCore > /dev/null
+	@LLVM_PROFILE_FILE="$(BUILD_DIR)/report-%p.profraw" $(BUILD_DIR)/BenchReport > /dev/null
+	@xcrun llvm-profdata merge -output=$(BUILD_DIR)/default.profdata $(BUILD_DIR)/*.profraw
+	@rm -f $(BUILD_DIR)/*.profraw
+	@echo "=== Step 3: 使用 PGO 剖面引导全量优化重编 ==="
+	@find $(BUILD_DIR) -name '*.o' -delete
+	@$(MAKE) all \
+		CXXFLAGS="$(CXXFLAGS) -fprofile-instr-use=$(CURDIR)/$(BUILD_DIR)/default.profdata -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date" \
+		LDFLAGS="$(LDFLAGS) -fprofile-instr-use=$(CURDIR)/$(BUILD_DIR)/default.profdata"
 
 run: all
 	@cd $(BIN_DIR) && ./$(notdir $(TARGET))

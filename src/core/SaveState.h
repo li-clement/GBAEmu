@@ -9,10 +9,10 @@
 
 namespace Core {
 
-// 即时存档魔数与格式版本
+// 即时存档魔数与格式版本（v3 新增 APU 扫频/双Bank Wave RAM 状态）
 inline constexpr uint8_t kSaveStateMagic[8] = {'G', 'B', 'A', 'S',
                                                'T', 'A', 'T', '1'};
-inline constexpr uint32_t kSaveStateVersion = 1;
+inline constexpr uint32_t kSaveStateVersion = 3;
 
 // 24 字节即时存档文件头（小端存储）
 struct SaveStateHeader {

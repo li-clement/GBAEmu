@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <vector>
 
 namespace Core {
 
@@ -141,9 +142,38 @@ private:
   alignas(64) uint32_t palCache32_[512];
   void updatePaletteCache();
 
-  // 每条扫描线寄存器状态快照与活跃 OAM 行表
+  // 预解码 OAM 精灵缓存条目（随 oamDirty_ 按需重建，消除每行重复解码）
+  struct DecodedObj {
+    int16_t x = 0;
+    int16_t y = 0;
+    uint16_t tileIndex = 0;
+    uint8_t width = 0;
+    uint8_t height = 0;
+    uint8_t boxW = 0;
+    uint8_t boxH = 0;
+    uint8_t objMode = 2;
+    uint8_t gfxMode = 0;
+    uint8_t colorMode = 0;
+    uint8_t priority = 0;
+    uint8_t paletteBank = 0;
+    uint8_t hFlip = 0;
+    uint8_t vFlip = 0;
+    uint8_t affIdx = 0;
+    uint8_t valid = 0;
+  };
+
+  // 每条扫描线寄存器状态快照、活跃 OAM 行表与预解码精灵数组
   ScanlineState scanlines_[160];
   alignas(16) LineOamList oamRows_[160];
+  DecodedObj decodedObjs_[128];
+
+  // 仿射背景硬件内部累加参考点追踪（支持 HBlank 逐行修改仿射矩阵与写入重载）
+  int32_t bg2IntX_ = 0;
+  int32_t bg2IntY_ = 0;
+  int32_t bg3IntX_ = 0;
+  int32_t bg3IntY_ = 0;
+  int lastBg2Line_ = -2;
+  int lastBg3Line_ = -2;
 
   // 行级仿射坐标生成复用缓冲
   alignas(64) int32_t affineTexX_[240];
@@ -166,8 +196,29 @@ private:
   int cachedDstH_ = 0;
   UpscaleFilter cachedFilter_ = UpscaleFilter::PixelSharp;
 
+  // 带状 Lanczos-3 与原生流式 LCD 缓冲（消灭 99% 稀疏度稠密 GEMM 开销）
+  struct BandedWeights1D {
+    int srcLen = 0;
+    int dstLen = 0;
+    std::vector<int> starts;     // [dstLen] 每个目标像素的起始源索引
+    std::vector<uint8_t> counts; // [dstLen] 有效非零抽头数 (<= 6)
+    std::vector<float> weights;  // [dstLen * 6] 归一化权重
+    void buildLanczos3(int sLen, int dLen);
+  };
+  alignas(64) uint32_t lcdNativeBuf_[240u * 160u];
+  BandedWeights1D bandedLanczosH_;
+  BandedWeights1D bandedLanczosV_;
+  AlignedBuffer bandedMidR_;
+  AlignedBuffer bandedMidG_;
+  AlignedBuffer bandedMidB_;
+  AlignedBuffer amxConcatSrc_;
+  AlignedBuffer amxConcatScratch_;
+
   void ensureSourcePlanes(size_t pixelCount);
   void ensureScaleBuffers(int dstW, int dstH, UpscaleFilter filter);
+  void upscaleBandedLanczos3(const uint32_t *srcRGBA, size_t srcPixelStride,
+                             uint32_t *dstRGBA, int dstW, int dstH,
+                             size_t dstPixelStride);
   static inline void pushLayeredPixel(LayeredScanline &ls, int x,
                                       uint32_t color, uint8_t order,
                                       uint8_t layerBit, uint8_t semiObj);

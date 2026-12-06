@@ -13,6 +13,10 @@ namespace Core {
 constexpr int CYCLES_PER_DOT = 4;
 constexpr int DOTS_PER_LINE = 308;
 constexpr int CYCLES_PER_LINE = DOTS_PER_LINE * CYCLES_PER_DOT; // 1232
+constexpr int CYCLES_HDRAW = 240 * CYCLES_PER_DOT;            // 960
+constexpr int CYCLES_HBLANK = 68 * CYCLES_PER_DOT;            // 272
+static_assert(CYCLES_HDRAW + CYCLES_HBLANK == CYCLES_PER_LINE,
+              "HDraw 与 HBlank 周期之和必须等于单扫描线周期");
 constexpr int VISIBLE_LINES = 160;
 constexpr int VBLANK_LINES = 68;
 constexpr int TOTAL_LINES = 228;

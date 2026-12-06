@@ -90,6 +90,7 @@ private:
   int cyclesUntilNextTimerOverflow(int maxCycles) const;
   void advanceTimers(int cycles);
   void advanceSubsystems(int cycles);
+  void runCycleSegment(int targetCycles);
   void checkSoundDMA(int timerId);
 
   // Interrupts

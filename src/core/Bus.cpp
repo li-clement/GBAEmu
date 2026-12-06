@@ -20,8 +20,9 @@ Bus::Bus() {
   palette.resize(1024);
   vram.resize(96 * 1024);
   oam.resize(1024);
-  rom.resize(32 * 1024 * 1024); // 预分配最大 32MB 简化镜像访问
-  initMemoryMap();
+  rom.assign(16 * 1024, 0); // 默认按最小 16KB 分配，加载 ROM 后按 2 的幂次动态伸缩
+  romMask_ = 0x3FFFu;
+  initFastPageTables();
 }
 
 Bus::~Bus() {}
@@ -34,9 +35,22 @@ void Bus::loadBIOS(const std::vector<uint8_t> &data) {
 }
 
 void Bus::loadROM(const std::vector<uint8_t> &data) {
-  std::fill(rom.begin(), rom.end(), 0);
-  if (data.size() <= rom.size()) {
-    std::copy(data.begin(), data.end(), rom.begin());
+  // 计算不小于 ROM 实际大小的最小 2 的幂次（钳位在 16KB ~ 32MB），精确支持硬件镜像并节省内存
+  size_t pow2Size = 16u * 1024u;
+  constexpr size_t kMaxRomSize = 32u * 1024u * 1024u;
+  const size_t targetSize = std::min(data.size(), kMaxRomSize);
+  while (pow2Size < targetSize && pow2Size < kMaxRomSize) {
+    pow2Size <<= 1;
+  }
+
+  rom.assign(pow2Size, 0);
+  if (targetSize > 0) {
+    std::memcpy(rom.data(), data.data(), targetSize);
+  }
+  romMask_ = static_cast<uint32_t>(pow2Size - 1u);
+  initFastPageTables();
+  if (cpu) {
+    cpu->invalidateCodeCache();
   }
 }
 
@@ -45,24 +59,40 @@ void Bus::setBackup(Backup *b) {
   hasEEPROM_ =
       (b != nullptr) && (b->getType() == Backup::Type::EEPROM_512 ||
                          b->getType() == Backup::Type::EEPROM_8K);
+  fastReadPtr_[0x0D] = hasEEPROM_ ? nullptr : rom.data();
+  fastReadMask_[0x0D] = romMask_;
 }
 
-void Bus::initMemoryMap() {
-  for (int i = 0; i < 256; i++) {
-    memory_map[i] = nullptr;
+void Bus::initFastPageTables() {
+  for (int i = 0; i < 16; ++i) {
+    fastReadPtr_[i] = nullptr;
+    fastReadMask_[i] = 0;
+    fastWritePtr_[i] = nullptr;
+    fastWriteMask_[i] = 0;
   }
 
-  memory_map[0x00] = bios.data();
-  memory_map[0x02] = wram_board.data();
-  memory_map[0x03] = wram_chip.data();
-  memory_map[0x04] = io_regs.data();
-  memory_map[0x05] = palette.data();
-  memory_map[0x06] = vram.data();
-  memory_map[0x07] = oam.data();
+  fastReadPtr_[0x02] = wram_board.data();
+  fastReadMask_[0x02] = 0x3FFFFu;
+  fastWritePtr_[0x02] = wram_board.data();
+  fastWriteMask_[0x02] = 0x3FFFFu;
 
-  for (int i = 0x08; i <= 0x0D; i++) {
-    memory_map[i] = rom.data();
+  fastReadPtr_[0x03] = wram_chip.data();
+  fastReadMask_[0x03] = 0x7FFFu;
+  fastWritePtr_[0x03] = wram_chip.data();
+  fastWriteMask_[0x03] = 0x7FFFu;
+
+  fastReadPtr_[0x05] = palette.data();
+  fastReadMask_[0x05] = 0x3FFu;
+
+  fastReadPtr_[0x07] = oam.data();
+  fastReadMask_[0x07] = 0x3FFu;
+
+  for (int i = 0x08; i <= 0x0C; ++i) {
+    fastReadPtr_[i] = rom.data();
+    fastReadMask_[i] = romMask_;
   }
+  fastReadPtr_[0x0D] = hasEEPROM_ ? nullptr : rom.data();
+  fastReadMask_[0x0D] = romMask_;
 }
 
 uint8_t *Bus::getDMAPointer(uint32_t addr, uint32_t byteLen, bool isWrite,
@@ -94,8 +124,16 @@ uint8_t *Bus::getDMAPointer(uint32_t addr, uint32_t byteLen, bool isWrite,
   }
   case 0x06: {
     uint32_t off = mirrorVRAM(addr);
-    if (off + byteLen <= 0x18000u)
+    if (off + byteLen <= 0x18000u) {
+      if (isWrite) {
+        const uint32_t p0 = off >> 12;
+        const uint32_t p1 = (off + byteLen - 1u) >> 12;
+        for (uint32_t p = p0; p <= p1 && p < 24u; ++p) {
+          vramDirtyPages_ |= (1u << p);
+        }
+      }
       return vram.data() + off;
+    }
     return nullptr;
   }
   case 0x07: {
@@ -113,14 +151,14 @@ uint8_t *Bus::getDMAPointer(uint32_t addr, uint32_t byteLen, bool isWrite,
   case 0x0B:
   case 0x0C:
     if (!isWrite) {
-      uint32_t off = addr & 0x01FFFFFFu;
+      uint32_t off = addr & romMask_;
       if (off + byteLen <= rom.size())
         return rom.data() + off;
     }
     return nullptr;
   case 0x0D:
     if (!isWrite && !hasEEPROM_) {
-      uint32_t off = addr & 0x01FFFFFFu;
+      uint32_t off = addr & romMask_;
       if (off + byteLen <= rom.size())
         return rom.data() + off;
     }
@@ -157,7 +195,7 @@ uint8_t Bus::read8Slow(uint32_t addr) {
   case 0x0D:
     if (hasEEPROM_ && addr >= 0x0D000000u)
       return static_cast<uint8_t>(backup->eepromRead() & 0xFFu);
-    return rom[addr & 0x01FFFFFFu];
+    return rom[addr & romMask_];
   case 0x0E:
     if (backup)
       return backup->read8(addr & 0xFFFFu);
@@ -194,7 +232,7 @@ uint16_t Bus::read16Slow(uint32_t addr) {
   case 0x0D:
     if (hasEEPROM_)
       return backup->eepromRead();
-    return load16LE(&rom[addr & 0x01FFFFFEu]);
+    return load16LE(&rom[addr & romMask_ & ~1u]);
   case 0x0E:
     if (backup) {
       uint8_t lo = backup->read8(addr & 0xFFFFu);
@@ -220,7 +258,7 @@ uint32_t Bus::read32Slow(uint32_t addr) {
            (static_cast<uint32_t>(read16Slow(aligned + 2)) << 16);
   }
   case 0x0D:
-    return load32LE(&rom[addr & 0x01FFFFFCu]);
+    return load32LE(&rom[addr & romMask_ & ~3u]);
   case 0x0E:
     if (backup) {
       uint8_t b = backup->read8(addr & 0xFFFFu);
@@ -260,6 +298,14 @@ void Bus::write8Slow(uint32_t addr, uint8_t value) {
         io_regs[offset] &= ~value;
       } else {
         io_regs[offset] = value;
+        if (offset >= 0x28u && offset <= 0x2Bu)
+          bgAffineRefDirty_ |= 0x01u;
+        else if (offset >= 0x2Cu && offset <= 0x2Fu)
+          bgAffineRefDirty_ |= 0x02u;
+        else if (offset >= 0x38u && offset <= 0x3Bu)
+          bgAffineRefDirty_ |= 0x04u;
+        else if (offset >= 0x3Cu && offset <= 0x3Fu)
+          bgAffineRefDirty_ |= 0x08u;
       }
 
       if (gba) {
@@ -311,6 +357,14 @@ void Bus::write16Slow(uint32_t addr, uint16_t value) {
         store16LE(&io_regs[0x202u], currentIF & ~value);
       } else {
         store16LE(&io_regs[offset], value);
+        if (offset == 0x28u || offset == 0x2Au)
+          bgAffineRefDirty_ |= 0x01u;
+        else if (offset == 0x2Cu || offset == 0x2Eu)
+          bgAffineRefDirty_ |= 0x02u;
+        else if (offset == 0x38u || offset == 0x3Au)
+          bgAffineRefDirty_ |= 0x04u;
+        else if (offset == 0x3Cu || offset == 0x3Eu)
+          bgAffineRefDirty_ |= 0x08u;
       }
 
       if (gba) {
@@ -403,9 +457,11 @@ bool Bus::deserialize(StateReader &r) {
       !r.readBool(vectorTableWritable_)) {
     return false;
   }
-  // 恢复调色板与 OAM 后标记脏标志，确保 PPU 立刻重建 512 项 RGBA 缓存与行级精灵索引表
+  // 恢复调色板、OAM、VRAM 与仿射参考点脏标志，确保立刻同步最新状态
   markPaletteDirty();
   markOamDirty();
+  markAllVramDirty();
+  bgAffineRefDirty_ = 0x0Fu;
   return r.ok();
 }
 

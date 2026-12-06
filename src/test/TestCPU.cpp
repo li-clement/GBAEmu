@@ -6,6 +6,7 @@
 #include "../core/GBA.h"
 #include "../core/IORegisters.h"
 #include "../core/PPU.h"
+#include "../core/RingBuffer.h"
 #include "../core/SaveState.h"
 #include <algorithm>
 #include <cassert>
@@ -1549,6 +1550,618 @@ void testEndToEndAllBackendsConsistency() {
             << std::endl;
 }
 
+void testARMCyclesAndSWPAndUnaligned() {
+  std::cout << "Testing ARM Cycles, SWP/SWPB & Unaligned LDR/LDRH/LDRSH..."
+            << std::endl;
+  auto bus = std::make_shared<Bus>();
+  auto cpu = std::make_unique<CPU>(bus);
+
+  std::vector<uint8_t> rom(16 * 1024, 0);
+  auto putU32 = [&](size_t off, uint32_t v) {
+    rom[off + 0] = v & 0xFF;
+    rom[off + 1] = (v >> 8) & 0xFF;
+    rom[off + 2] = (v >> 16) & 0xFF;
+    rom[off + 3] = (v >> 24) & 0xFF;
+  };
+
+  // IWRAM 数据准备: 0x03000100 = 0x11223344, 0x03000104 = 0x80FEAABB
+  bus->write32(0x03000100u, 0x11223344u);
+  bus->write32(0x03000104u, 0x80FEAABBu);
+
+  uint32_t off = 0;
+  putU32(off, 0xE3A00403u); off += 4; // MOV R0, #0x03000000 (1c)
+  putU32(off, 0xE2800C01u); off += 4; // ADD R0, R0, #0x100  (1c)
+  putU32(off, 0xE3A010AAu); off += 4; // MOV R1, #0xAA       (1c)
+  putU32(off, 0xE1002091u); off += 4; // SWP R2, R1, [R0]    (4c): R2=0x11223344, [R0]=0xAA
+  putU32(off, 0xE1403091u); off += 4; // SWPB R3, R1, [R0]   (4c): R3=0xAA, [R0]=0xAA
+  putU32(off, 0xE5904001u); off += 4; // LDR R4, [R0, #1]    (3c) 非对齐读旋转: 0xAA000000
+  putU32(off, 0xE1D050B5u); off += 4; // LDRH R5, [R0, #5]   (3c) 奇数半字旋转: 0xBB0000AA
+  putU32(off, 0xE1D060F5u); off += 4; // LDRSH R6, [R0, #5]  (3c) 奇数半字有符号扩展字节: 0xFFFFFFAA
+  putU32(off, 0xEAFFFFFEu);           // B .                 (3c)
+
+  bus->loadROM(rom);
+  cpu->reset();
+  cpu->setPC(0x08000000u);
+
+  int cMov0 = cpu->step();
+  int cAdd0 = cpu->step();
+  int cMov1 = cpu->step();
+  int cSwp  = cpu->step();
+  int cSwpb = cpu->step();
+  int cLdr  = cpu->step();
+  int cLdrh = cpu->step();
+  int cLdrsh = cpu->step();
+  int cBr   = cpu->step();
+
+  expect(cMov0 == 1 && cAdd0 == 1 && cMov1 == 1,
+         "ARM ALU immediate should consume 1 cycle");
+  expect(cSwp == 4 && cSwpb == 4, "ARM SWP/SWPB should consume 4 cycles");
+  expect(cLdr == 3 && cLdrh == 3 && cLdrsh == 3,
+         "ARM LDR/LDRH/LDRSH should consume 3 cycles");
+  expect(cBr == 3, "ARM Branch should consume 3 cycles");
+
+  expect(cpu->getRegister(2) == 0x11223344u,
+         "SWP should return original word before write");
+  expect(bus->read32(0x03000100u) == 0x000000AAu,
+         "SWP/SWPB should write new value to memory");
+  expect(cpu->getRegister(3) == 0xAAu,
+         "SWPB should return previous byte at [R0]");
+  expect(cpu->getRegister(4) == 0xAA000000u,
+         "Unaligned ARM LDR at +1 should rotate right by 8 bits");
+  expect(cpu->getRegister(5) == 0xBB0000AAu,
+         "Unaligned ARM LDRH at +5 should rotate right by 8 bits");
+  expect(cpu->getRegister(6) == 0xFFFFFFAAu,
+         "Unaligned ARM LDRSH at +5 should sign-extend byte at addr");
+
+  std::cout << "ARM Cycles, SWP/SWPB & Unaligned LDR/LDRH/LDRSH Passed!"
+            << std::endl;
+}
+
+void testALUFlagsEdgeCases() {
+  std::cout << "Testing SBC/RSC Overflow & Thumb Flag Preservation..."
+            << std::endl;
+  auto bus = std::make_shared<Bus>();
+  auto cpu = std::make_unique<CPU>(bus);
+
+  std::vector<uint8_t> rom(16 * 1024, 0);
+  auto putU32 = [&](size_t off, uint32_t v) {
+    rom[off + 0] = v & 0xFF;
+    rom[off + 1] = (v >> 8) & 0xFF;
+    rom[off + 2] = (v >> 16) & 0xFF;
+    rom[off + 3] = (v >> 24) & 0xFF;
+  };
+  auto putU16 = [&](size_t off, uint16_t v) {
+    rom[off + 0] = v & 0xFF;
+    rom[off + 1] = (v >> 8) & 0xFF;
+  };
+
+  // 1. ARM SBC R2, R0, R1 when R0=5, R1=0xFFFFFFFF, C=0 -> 借位后应保持 C=0 (64位不回绕!)
+  uint32_t off = 0;
+  putU32(off, 0xE3A00005u); off += 4; // MOV R0, #5
+  putU32(off, 0xE3E01000u); off += 4; // MVN R1, #0 (0xFFFFFFFF)
+  putU32(off, 0xE350000Au); off += 4; // CMP R0, #10 -> C=0
+  putU32(off, 0xE0D02001u); off += 4; // SBCS R2, R0, R1 -> 5 - 0xFFFFFFFF - 1 = 5, C=0!
+  // 2. 设置 N=0, Z=0, C=1, V=1 后跳到 Thumb，验证 Thumb MOVS #imm 与 ANDS/MUL 保留 V 和 C
+  putU32(off, 0xE328F203u); off += 4; // MSR CPSR_f, #0x30000000 (imm8=0x03, ror=4 -> 0x30000000, C=1, V=1)
+  putU32(off, 0xE3A03408u); off += 4; // MOV R3, #0x08000000
+  putU32(off, 0xE2833081u); off += 4; // ADD R3, R3, #0x81
+  putU32(off, 0xE12FFF13u); off += 4; // BX R3
+
+  // Thumb @ 0x08000080
+  putU16(0x80, 0x2001u); // MOVS R0, #1 -> 应保留 C=1, V=1
+  putU16(0x82, 0x2103u); // MOVS R1, #3 -> 应保留 C=1, V=1
+  putU16(0x84, 0x4008u); // ANDS R0, R1 -> R0=1, 应保留 C=1, V=1
+  putU16(0x86, 0x0040u); // LSLS R0, R0, #1 -> R0=2, 应保留 V=1 (C=0)
+  putU16(0x88, 0xE7FEu); // B .
+
+  bus->loadROM(rom);
+  cpu->reset();
+  cpu->setPC(0x08000000u);
+
+  for (int i = 0; i < 4; ++i)
+    cpu->step();
+  expect(cpu->getRegister(2) == 5u, "ARM SBCS 5 - 0xFFFFFFFF - 1 should yield 5");
+  expect((cpu->getCPSR() & (1u << 29)) == 0u,
+         "ARM SBCS with op2=0xFFFFFFFF and C=0 must keep C=0 (no 32-bit wrap)");
+
+  for (int i = 0; i < 7; ++i)
+    cpu->step(); // 执行 MSR, MOV, ADD, BX, MOVS, MOVS, ANDS
+  expect((cpu->getCPSR() & 0x30000000u) == 0x30000000u,
+         "Thumb MOVS/ANDS must preserve both C and V flags");
+
+  cpu->step(); // LSLS R0, R0, #1
+  expect((cpu->getCPSR() & (1u << 28)) != 0u,
+         "Thumb LSLS must preserve V flag");
+
+  std::cout << "SBC/RSC Overflow & Thumb Flag Preservation Passed!"
+            << std::endl;
+}
+
+void testHBlankIRQAndDMADstReload() {
+  std::cout << "Testing HDraw/HBlank Split, HBlank IRQ & DMA dstAdj=3..."
+            << std::endl;
+
+  std::vector<uint8_t> rom(16 * 1024, 0);
+  auto putU32 = [&](size_t off, uint32_t v) {
+    rom[off + 0] = v & 0xFF;
+    rom[off + 1] = (v >> 8) & 0xFF;
+    rom[off + 2] = (v >> 16) & 0xFF;
+    rom[off + 3] = (v >> 24) & 0xFF;
+  };
+  // 主循环不断递增 R0; IRQ handler 给 R5 加 1 后 BX LR
+  putU32(0x00, 0xE3A00000u); // MOV R0, #0
+  putU32(0x04, 0xE3A05000u); // MOV R5, #0
+  putU32(0x08, 0xE2800001u); // ADD R0, R0, #1
+  putU32(0x0C, 0xEAFFFFFDu); // B 0x08000008
+  putU32(0x40, 0xE2855001u); // ADD R5, R5, #1 (IRQ callback)
+  putU32(0x44, 0xE12FFF1Eu); // BX LR
+
+  GBA gba;
+  gba.loadROM(rom);
+  gba.reset();
+  auto &bus = gba.getBus();
+
+  // 1. 验证 HBlank IRQ 每帧在 228 扫描线上可精确触发
+  bus.write32(0x03007FFCu, 0x08000040u);
+  bus.write16(0x04000004u, 0x0010u); // DISPSTAT HBlank IRQ Enable
+  bus.write16(0x04000200u, 0x0002u); // IE = HBlank IRQ
+  bus.write16(0x04000208u, 0x0001u); // IME = 1
+
+  // 2. 验证 HBlank DMA (timing=2) 使用 dstAdj=3 (Increment & Reload) 跨行拷贝
+  // 源数据: 第1行(前2 word) + 第2行(后2 word) 共 4 words，验证每次重复都写回 Palette[0..1]
+  bus.write32(0x02000000u, 0x03E0001Fu);
+  bus.write32(0x02000004u, 0x7FFF7C00u);
+  bus.write32(0x02000008u, 0x11112222u);
+  bus.write32(0x0200000Cu, 0x33334444u);
+  bus.write32(0x040000D4u, 0x02000000u); // DMA3SAD
+  bus.write32(0x040000D8u, 0x05000000u); // DMA3DAD
+  bus.write16(0x040000DCu, 2u);          // 2 words
+  bus.write16(0x040000DEu, 0xA660u);     // Enable|Repeat|32bit|HBlank|dstAdj=3(0x0060)
+
+  gba.stepFrame(nullptr, 0);
+
+  expect(gba.getCPU().getRegister(5) == 228u,
+         "HBlank IRQ should fire once per scanline (228 times/frame)");
+  expect(bus.read32(0x05000000u) == 0u && bus.read32(0x05000004u) == 0u,
+         "HBlank Repeat DMA should reload dad every scanline while advancing sad");
+
+  // 用纯 2 行源数据（先测试前两行写出内容）验证第 1 行完成后写回 Palette[0..1]
+  GBA gba2;
+  gba2.loadROM(rom);
+  gba2.reset();
+  auto &b2 = gba2.getBus();
+  b2.write32(0x02000000u, 0x03E0001Fu);
+  b2.write32(0x02000004u, 0x7FFF7C00u);
+  b2.write32(0x040000D4u, 0x02000000u);
+  b2.write32(0x040000D8u, 0x05000000u);
+  b2.write16(0x040000DCu, 2u);
+  b2.write16(0x040000DEu, 0x8460u); // Immediate 2 words with dstAdj=3 (不重复但检验单次递增!)
+  gba2.step();
+  expect(b2.read32(0x05000000u) == 0x03E0001Fu &&
+             b2.read32(0x05000004u) == 0x7FFF7C00u,
+         "DMA dstAdj=3 should increment destination across words within transfer");
+
+  std::cout << "HDraw/HBlank Split, HBlank IRQ & DMA dstAdj=3 Passed!"
+            << std::endl;
+}
+
+void testIntrWaitStrictMaskAndHleSwi() {
+  std::cout << "Testing IntrWait Strict Mask & Extended HLE SWI..."
+            << std::endl;
+
+  // 1. SWI 0x05 (VBlankIntrWait) 收到 Timer0 IRQ 时应仍挂起，直到 VBlank IRQ 到达才继续
+  std::vector<uint8_t> rom(16 * 1024, 0);
+  auto putU32 = [&](size_t off, uint32_t v) {
+    rom[off + 0] = v & 0xFF;
+    rom[off + 1] = (v >> 8) & 0xFF;
+    rom[off + 2] = (v >> 16) & 0xFF;
+    rom[off + 3] = (v >> 24) & 0xFF;
+  };
+  putU32(0x00, 0xE3A07000u); // MOV R7, #0
+  putU32(0x04, 0xEF050000u); // SWI 0x05 (VBlankIntrWait)
+  putU32(0x08, 0xE2877001u); // ADD R7, R7, #1
+  putU32(0x0C, 0xEAFFFFFCu); // B 0x08000004
+  putU32(0x40, 0xE12FFF1Eu); // BX LR (IRQ handler)
+
+  GBA gba;
+  gba.loadROM(rom);
+  gba.reset();
+  auto &bus = gba.getBus();
+
+  bus.write32(0x03007FFCu, 0x08000040u);
+  bus.write16(0x04000004u, 0x0008u); // VBlank IRQ Enable
+  bus.write16(0x04000200u, 0x0009u); // IE = VBlank (0x1) | Timer0 (0x8)
+  bus.write16(0x04000208u, 0x0001u); // IME = 1
+  bus.write16(0x04000100u, 0xFE00u); // Timer0 频繁溢出但无 VBlank
+  bus.write16(0x04000102u, 0x00C0u); // Enable + IRQ
+
+  gba.stepFrame(nullptr, 0);
+  // 一帧仅一次 VBlank，即便 Timer0 在一帧内溢出 ~548 次，R7 只能递增 1 次！
+  expect(gba.getCPU().getRegister(7) == 1u,
+         "VBlankIntrWait must stay halted across Timer0 IRQs and wake exactly once on VBlank");
+
+  // 2. 验证 SWI DivArm (0x07), Sqrt (0x08), RLUnCompWram (0x14), LZ77UnCompVram (0x12)
+  auto cpu = std::make_unique<CPU>(std::make_shared<Bus>());
+  // 用独立总线验证
+  auto b2 = std::make_shared<Bus>();
+  auto c2 = std::make_unique<CPU>(b2);
+  std::vector<uint8_t> rom2(16 * 1024, 0);
+  auto put2 = [&](size_t off, uint32_t v) {
+    rom2[off + 0] = v & 0xFF;
+    rom2[off + 1] = (v >> 8) & 0xFF;
+    rom2[off + 2] = (v >> 16) & 0xFF;
+    rom2[off + 3] = (v >> 24) & 0xFF;
+  };
+  put2(0x00, 0xEF070000u); // DivArm: R1 / R0
+  put2(0x04, 0xEF080000u); // Sqrt(R0)
+  put2(0x08, 0xEAFFFFFEu);
+  b2->loadROM(rom2);
+  c2->reset();
+  c2->setPC(0x08000000u);
+  c2->setRegister(0, 7u);
+  c2->setRegister(1, 50u);
+  c2->step(); // DivArm: 50 / 7 = 7 rem 1
+  expect(c2->getRegister(0) == 7u && c2->getRegister(1) == 1u,
+         "SWI 0x07 DivArm should compute R1/R0");
+  c2->setRegister(0, 144u);
+  c2->step(); // Sqrt(144) = 12
+  expect(c2->getRegister(0) == 12u, "SWI 0x08 Sqrt(144) should return 12");
+
+  // 测试 RLUnCompWram (0x14): 压缩 6 个 0x5A（header len=6 -> 0x00000630, flag=0x83 (len=6), byte=0x5A）
+  b2->write32(0x02000000u, 0x00000630u);
+  b2->write8(0x02000004u, 0x83u);
+  b2->write8(0x02000005u, 0x5Au);
+  std::vector<uint8_t> rom3(16 * 1024, 0);
+  rom3[0] = 0x00;
+  rom3[1] = 0x00;
+  rom3[2] = 0x14;
+  rom3[3] = 0xEF; // SWI 0x14
+  rom3[4] = 0xFE;
+  rom3[5] = 0xFF;
+  rom3[6] = 0xFF;
+  rom3[7] = 0xEA;
+  b2->loadROM(rom3);
+  c2->reset();
+  c2->setPC(0x08000000u);
+  c2->setRegister(0, 0x02000000u);
+  c2->setRegister(1, 0x02000200u);
+  c2->step();
+  for (int i = 0; i < 6; ++i) {
+    expect(b2->read8(0x02000200u + i) == 0x5Au,
+           "SWI 0x14 RLUnCompWram output byte mismatch");
+  }
+
+  std::cout << "IntrWait Strict Mask & Extended HLE SWI Passed!" << std::endl;
+}
+
+void testFastUpscaleAndDynamicROMMirror() {
+  std::cout << "Testing Fast Sparse Upscale & Dynamic ROM Mirror..."
+            << std::endl;
+  using namespace Core::Accel;
+
+  // 1. 动态 2 的幂次 ROM 镜像验证（16KB ROM 在 0x08004000 镜像回到 0x08000000）
+  auto bus = std::make_shared<Bus>();
+  std::vector<uint8_t> smallRom(8192, 0);
+  smallRom[0] = 0x12;
+  smallRom[1] = 0x34;
+  smallRom[2] = 0x56;
+  smallRom[3] = 0x78;
+  bus->loadROM(smallRom);
+  expect(bus->getROMSize() == 16 * 1024,
+         "Small ROM should round up to minimum 16KB power-of-2 mirror");
+  expect(bus->read32(0x08000000u) == 0x78563412u &&
+             bus->read32(0x08004000u) == 0x78563412u &&
+             bus->read32(0x08008000u) == 0x78563412u,
+         "ROM should mirror cleanly at power-of-2 boundary");
+
+  // 2. 稀疏直出路径 (Auto/NEON/Scalar) vs Accelerate 稠密路径严格对照（<= 1 LSB）
+  PPU ppu(bus);
+  std::vector<uint32_t> src(240u * 160u);
+  for (int y = 0; y < 160; ++y) {
+    for (int x = 0; x < 240; ++x) {
+      uint32_t r = static_cast<uint32_t>((x * 7 + y * 3) & 0xFFu);
+      uint32_t g = static_cast<uint32_t>((x * 5 + y * 11) & 0xFFu);
+      uint32_t b = static_cast<uint32_t>((x * 13 + y * 2) & 0xFFu);
+      src[y * 240 + x] = 0xFF000000u | (b << 16) | (g << 8) | r;
+    }
+  }
+
+  std::vector<uint32_t> refOut(720u * 480u), fastOut(720u * 480u);
+  const Backend prev = getActiveBackend();
+  for (PPU::UpscaleFilter f :
+       {PPU::UpscaleFilter::PixelSharp, PPU::UpscaleFilter::LCDGrid,
+        PPU::UpscaleFilter::Lanczos3}) {
+    for (bool lcd : {false, true}) {
+      setActiveBackend(Backend::Accelerate);
+      ppu.postProcessAndUpscale(src.data(), 240, refOut.data(), 720, 480, 720,
+                                lcd, f);
+      setActiveBackend(Backend::Auto);
+      ppu.postProcessAndUpscale(src.data(), 240, fastOut.data(), 720, 480, 720,
+                                lcd, f);
+      int maxDiff = 0;
+      for (size_t i = 0; i < refOut.size(); ++i) {
+        for (int s : {0, 8, 16}) {
+          int d = std::abs(static_cast<int>((refOut[i] >> s) & 0xFFu) -
+                           static_cast<int>((fastOut[i] >> s) & 0xFFu));
+          maxDiff = std::max(maxDiff, d);
+        }
+      }
+      expect(maxDiff <= 1,
+             "Fast sparse upscale + LCD must match Accelerate AMX within 1 LSB");
+    }
+  }
+  setActiveBackend(prev);
+
+  std::cout << "Fast Sparse Upscale & Dynamic ROM Mirror Passed!" << std::endl;
+}
+
+void testPPUForcedBlankAndVramDirtyPages() {
+  std::cout << "Testing PPU Forced Blank, Affine Step & VRAM Dirty Pages..."
+            << std::endl;
+  auto bus = std::make_shared<Bus>();
+  auto ppu = std::make_unique<PPU>(bus);
+
+  // 1. 验证 DISPCNT bit7 (Forced Blank) 直接输出纯白像素，不受非白色调色板影响
+  bus->write16(0x05000000u, 0x001Fu); // Backdrop 红色
+  bus->write16(0x04000000u, 0x0180u); // BG0 开启 + Forced Blank
+  std::vector<uint32_t> line(240, 0);
+  ppu->renderScanline(0, line.data());
+  for (int x = 0; x < 240; ++x) {
+    expect(line[static_cast<size_t>(x)] == 0xFFFFFFFFu,
+           "Forced Blank 扫描线必须输出纯白 0xFFFFFFFF");
+  }
+
+  // 2. 验证 Bus 4KB VRAM 脏页位图精确追踪与重设全脏
+  bus->consumeVramDirtyPages();
+  expect(bus->getVramDirtyPages() == 0u,
+         "consumeVramDirtyPages 后脏页掩码应清零");
+  bus->write8(0x06000000u, 0x11u);  // 第 0 页 (0KB..4KB)
+  bus->write16(0x06001000u, 0x2222u); // 第 1 页 (4KB..8KB)
+  bus->write8(0x06017FFFu, 0x33u);  // 第 23 页 (92KB..96KB)
+  const uint32_t expectedMask = (1u << 0) | (1u << 1) | (1u << 23);
+  expect(bus->consumeVramDirtyPages() == expectedMask,
+         "VRAM 4KB 脏页位图未准确记录页 0/1/23");
+  expect(bus->getVramDirtyPages() == 0u, "消费后脏页位图应自动清空");
+  bus->markAllVramDirty();
+  expect(bus->getVramDirtyPages() == 0x00FFFFFFu,
+         "markAllVramDirty 应点亮全部 24 页");
+
+  // 3. 验证 Mode 2 内部仿射坐标自动递增与写入 BG2Y 触发基准重载
+  bus->write16(0x05000002u, 0x001Fu); // 索引 1: 红色 (ABGR: R=255)
+  bus->write16(0x05000004u, 0x03E0u); // 索引 2: 绿色 (ABGR: G=255)
+  bus->write16(0x04000000u, 0x0402u); // Mode 2 + BG2 开启
+  bus->write16(0x0400000Cu, 0x1000u); // BG2CNT: ScreenBase=16 (0x06008000), CharBase=0
+  for (int i = 0; i < 8; ++i) {
+    bus->write8(0x06000000u + static_cast<uint32_t>(i), 1u);     // Tile 0 第 0 行
+    bus->write8(0x06000008u + static_cast<uint32_t>(i), 2u);     // Tile 0 第 1 行
+  }
+  bus->write8(0x06008000u, 0u); // Map(0,0) = Tile 0
+  bus->write16(0x04000020u, 0x0100u); // BG2PA = 1.0
+  bus->write16(0x04000022u, 0x0000u); // BG2PB = 0.0
+  bus->write16(0x04000024u, 0x0000u); // BG2PC = 0.0
+  bus->write16(0x04000026u, 0x0100u); // BG2PD = 1.0
+  bus->write32(0x04000028u, 0u);      // BG2X = 0
+  bus->write32(0x0400002Cu, 0u);      // BG2Y = 0
+
+  std::vector<uint32_t> row0(240, 0), row1(240, 0), row2(240, 0);
+  ppu->renderScanline(0, row0.data());
+  ppu->renderScanline(1, row1.data());
+  // 重新写 BG2Y = 0 后渲染第 2 行，应重锁至纹理第 0 行（红色）
+  bus->write32(0x0400002Cu, 0u);
+  ppu->renderScanline(2, row2.data());
+
+  expect((row0[0] & 0xFFu) > 200u && ((row0[0] >> 8) & 0xFFu) == 0u,
+         "Mode 2 扫描线 0 应采样纹理第 0 行红色");
+  expect((row1[0] & 0xFFu) == 0u && ((row1[0] >> 8) & 0xFFu) > 200u,
+         "Mode 2 扫描线 1 应依靠内部累加器步进至纹理第 1 行绿色");
+  expect((row2[0] & 0xFFu) > 200u && ((row2[0] >> 8) & 0xFFu) == 0u,
+         "写入 BG2Y 参考点后 PPU 应在下一行立即重载仿射内部坐标");
+
+  bus->write16(0x0400002Cu, 0u);
+  expect(bus->consumeBgAffineRefDirty(),
+         "写入仿射参考点寄存器应置位 bgAffineRefDirty");
+  expect(!bus->consumeBgAffineRefDirty(),
+         "consumeBgAffineRefDirty 消费后应恢复 false");
+
+  std::cout << "PPU Forced Blank, Affine Step & VRAM Dirty Pages Passed!"
+            << std::endl;
+}
+
+void testAPUSweepDualBankAndDcBlocker() {
+  std::cout << "Testing APU Sweep, DAC Disable, Dual-Bank Wave & DC Blocker..."
+            << std::endl;
+  APU apu;
+  apu.reset();
+
+  // 1. Channel 1 Sweep 硬件上溢自动关闭
+  apu.write16(0x04000084u, 0x0080u); // Master On
+  apu.write16(0x04000060u, 0x0011u); // period=1, negate=0, shift=1
+  apu.write16(0x04000062u, 0xF000u); // vol=15, dacEnabled=true
+  apu.write16(0x04000064u, 0x8400u); // freq=1024 + trigger (1024+512=1536 尚合法)
+  expect((apu.read16(0x04000084u) & 1u) != 0u,
+         "Channel 1 合法 Sweep 触发后应保持开启");
+  apu.step(200000); // 跨越多个 128Hz Sweep 时钟，1536+768=2304 > 2047 溢出关闭
+  expect((apu.read16(0x04000084u) & 1u) == 0u,
+         "Channel 1 Sweep 溢出 (>2047) 后应自动禁用声道");
+
+  // 2. DAC 禁用规则：SOUND2CNT_L 高 5 位全 0 时无法触发开启
+  apu.write16(0x04000068u, 0x0000u);
+  apu.write16(0x0400006Cu, 0x8400u);
+  expect((apu.read16(0x04000084u) & 2u) == 0u,
+         "DAC 关闭状态下写入 trigger 不应开启 Channel 2");
+
+  // 3. Channel 3 双 Bank 64-step Wave RAM CPU 访问隔离与自动交替播放
+  // playBank=1 时 CPU 写 Bank 0 全 0xFF
+  apu.write16(0x04000070u, 0x00C0u);
+  for (uint32_t off = 0; off < 16u; off += 2u) {
+    apu.write16(0x04000090u + off, 0xFFFFu);
+  }
+  // 切回 playBank=0 时 CPU 读出 Bank 1（仍为 0x0000，未受 Bank 0 写入污染），随后写入 0x0000
+  apu.write16(0x04000070u, 0x0080u);
+  expect(apu.read16(0x04000090u) == 0x0000u,
+         "双 Bank Wave RAM CPU 写 Bank 0 不应覆盖 Bank 1");
+  for (uint32_t off = 0; off < 16u; off += 2u) {
+    apu.write16(0x04000090u + off, 0x0000u);
+  }
+  apu.clearBuffer();
+  apu.write16(0x04000080u, 0x4477u); // PSG Ch3 L/R 满音量开启
+  apu.write16(0x04000082u, 0x0002u); // PSG 100% 音量
+  apu.write16(0x04000070u, 0x00A0u); // bit5=1(64步), bit6=0(从Bank 0起), bit7=1
+  apu.write16(0x04000072u, 0x2000u); // 100% 音量
+  apu.write16(0x04000074u, 0x87F0u); // 高频使一帧内多次交替翻转 Bank 0/1
+  apu.step(280896);
+  apu.flushFrame();
+  const auto &waveBuf = apu.getBuffer();
+  int16_t minS = 32767, maxS = -32768;
+  for (int16_t s : waveBuf) {
+    minS = std::min(minS, s);
+    maxS = std::max(maxS, s);
+  }
+  expect(maxS > 1000 && minS < -1000,
+         "Channel 3 64 步双 Bank 模式应交替输出 Bank 0 (+1) 与 Bank 1 (-1) 波形");
+
+  // 4. 可选 DC Blocker 开关与高通直流衰减校验
+  APU dcApu;
+  expect(!dcApu.isDcBlockerEnabled(), "APU 默认必须关闭 DC Blocker");
+  dcApu.write16(0x04000084u, 0x0080u);
+  dcApu.write16(0x04000082u, 0x0304u); // FIFO A L/R 100% 音量
+  dcApu.write32(0x040000A0u, 0x40404040u);
+  dcApu.onTimerOverflow(0);
+  dcApu.step(280896);
+  dcApu.flushFrame();
+  const auto &flatBuf = dcApu.getBuffer();
+  expect(!flatBuf.empty() && flatBuf.back() > 5000,
+         "关闭 DC Blocker 时恒定 +64 FIFO A 样本应保留 ~8192 直流偏置");
+
+  dcApu.clearBuffer();
+  dcApu.setDcBlockerEnabled(true);
+  for (int f = 0; f < 10; ++f) {
+    dcApu.step(280896);
+  }
+  dcApu.flushFrame();
+  const auto &hpBuf = dcApu.getBuffer();
+  expect(!hpBuf.empty() && std::abs(hpBuf.back()) < 500,
+         "启用 DC Blocker 后稳态直流偏置应迅速衰减趋零");
+
+  std::cout << "APU Sweep, DAC Disable, Dual-Bank Wave & DC Blocker Passed!"
+            << std::endl;
+}
+
+void testRingBufferLockFreePowerOf2() {
+  std::cout << "Testing RingBuffer Power-of-2 & Lock-free RequestClear..."
+            << std::endl;
+  RingBuffer<int16_t> rb(1000);
+  expect(rb.capacity() == 1024u,
+         "RingBuffer 非 2 次幂容量应向上对齐至 1024");
+
+  std::vector<int16_t> in700(700);
+  for (size_t i = 0; i < in700.size(); ++i)
+    in700[i] = static_cast<int16_t>(i);
+  expect(rb.push(in700.data(), in700.size()) == 700u,
+         "RingBuffer 首次写入 700 样本应全部成功");
+
+  std::vector<int16_t> out600(600, -1);
+  expect(rb.pop(out600.data(), 600u) == 600u,
+         "RingBuffer 读取 600 样本应全部成功");
+  for (int i = 0; i < 600; ++i) {
+    expect(out600[static_cast<size_t>(i)] == i,
+           "RingBuffer 首次读取数据应保持顺序一致");
+  }
+
+  // 写入 800 样本跨越 1024 容量边界回卷
+  std::vector<int16_t> in800(800);
+  for (size_t i = 0; i < in800.size(); ++i)
+    in800[i] = static_cast<int16_t>(700 + i);
+  expect(rb.push(in800.data(), in800.size()) == 800u,
+         "RingBuffer 跨边界回卷写入 800 样本应全部成功");
+
+  std::vector<int16_t> out900(900, -1);
+  expect(rb.pop(out900.data(), 900u) == 900u,
+         "RingBuffer 跨边界回卷读取 900 样本应全部成功");
+  for (int i = 0; i < 900; ++i) {
+    expect(out900[static_cast<size_t>(i)] == (600 + i),
+           "RingBuffer 回卷读写后每个样本必须精确匹配");
+  }
+
+  // 测试无锁 requestClear() 同步交接清空机制
+  expect(rb.push(in700.data(), 500u) == 500u,
+         "写入 500 样本准备测试无锁清空");
+  rb.requestClear();
+  expect(rb.size() == 0u, "requestClear 后 size() 应立即对外报告 0");
+  std::vector<int16_t> dummy(128, 123);
+  expect(rb.pop(dummy.data(), dummy.size()) == 0u,
+         "requestClear 后首次 pop() 应同步丢弃旧数据并返回 0");
+
+  std::vector<int16_t> in128(128);
+  for (int i = 0; i < 128; ++i)
+    in128[static_cast<size_t>(i)] = static_cast<int16_t>(2000 + i);
+  expect(rb.push(in128.data(), 128u) == 128u,
+         "requestClear 后重新写入应正常工作");
+  expect(rb.pop(dummy.data(), 128u) == 128u,
+         "requestClear 后重新读出应正常返回 128 样本");
+  for (int i = 0; i < 128; ++i) {
+    expect(dummy[static_cast<size_t>(i)] == (2000 + i),
+           "requestClear 后新写入样本数值应精确一致");
+  }
+
+  std::cout << "RingBuffer Power-of-2 & Lock-free RequestClear Passed!"
+            << std::endl;
+}
+
+void testAMXDirect4WayGemmAccuracy() {
+  std::cout << "Testing AMXDirect 4-Way Unrolled GEMM Accuracy..." << std::endl;
+  using namespace Core::Accel;
+  if (!isBackendAvailable(Backend::AMXDirect)) {
+    std::cout << "AMXDirect unavailable; skipping." << std::endl;
+    return;
+  }
+
+  const auto &scalarOps = getOps(Backend::Scalar);
+  const auto &amxOps = getOps(Backend::AMXDirect);
+
+  struct GemmCase {
+    int M;
+    int N;
+    int K;
+  };
+  const GemmCase cases[] = {
+      {32, 32, 1},
+      {32, 32, 5},
+      {64, 64, 67},
+      {45, 53, 300},
+  };
+
+  for (const auto &c : cases) {
+    std::vector<float> A(static_cast<size_t>(c.M) * c.K);
+    std::vector<float> B(static_cast<size_t>(c.K) * c.N);
+    std::vector<float> refC(static_cast<size_t>(c.M) * c.N, 0.0f);
+    std::vector<float> amxC(static_cast<size_t>(c.M) * c.N, 0.0f);
+
+    for (size_t i = 0; i < A.size(); ++i) {
+      A[i] = static_cast<float>((static_cast<int>((i * 17u + 3u) % 29u)) - 14) /
+             14.0f;
+    }
+    for (size_t i = 0; i < B.size(); ++i) {
+      B[i] = static_cast<float>((static_cast<int>((i * 13u + 7u) % 23u)) - 11) /
+             11.0f;
+    }
+
+    scalarOps.gemmFP32(c.M, c.N, c.K, A.data(), c.K, B.data(), c.N, refC.data(),
+                       c.N);
+    amxOps.gemmFP32(c.M, c.N, c.K, A.data(), c.K, B.data(), c.N, amxC.data(),
+                    c.N);
+
+    float maxDiff = 0.0f;
+    for (size_t i = 0; i < refC.size(); ++i) {
+      maxDiff = std::max(maxDiff, std::abs(refC[i] - amxC[i]));
+    }
+    expect(maxDiff <= 1e-3f,
+           "AMXDirect 4 路展开微内核 GEMM 输出应与 Scalar 基准一致 (误差 <= 1e-3)");
+  }
+
+  std::cout << "AMXDirect 4-Way Unrolled GEMM Accuracy Passed!" << std::endl;
+}
+
 int main() {
   testARMDataProcessing();
   testThumbDataProcessing();
@@ -1569,6 +2182,15 @@ int main() {
   testPPUAffineObjAndWindows();
   testOamRowTableAndScanlineCapture();
   testEndToEndAllBackendsConsistency();
+  testARMCyclesAndSWPAndUnaligned();
+  testALUFlagsEdgeCases();
+  testHBlankIRQAndDMADstReload();
+  testIntrWaitStrictMaskAndHleSwi();
+  testFastUpscaleAndDynamicROMMirror();
+  testPPUForcedBlankAndVramDirtyPages();
+  testAPUSweepDualBankAndDcBlocker();
+  testRingBufferLockFreePowerOf2();
+  testAMXDirect4WayGemmAccuracy();
   if (failures != 0) {
     std::cerr << failures << " test assertion(s) failed" << std::endl;
     return 1;

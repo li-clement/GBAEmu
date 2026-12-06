@@ -37,13 +37,15 @@ public:
   int timerForFifoA() const { return (soundcnt_h >> 10) & 1; }
   int timerForFifoB() const { return (soundcnt_h >> 14) & 1; }
 
-  // 调试/测试用：动态重采样微调比率（DRC，用于平滑锁相至 60Hz 显示 VSync）
+  // 动态速率与隔直高通滤波控制（隔直默认关闭以保证直流单测精确，GUI 实时播放开启）
   void setDynamicRateRatio(double ratio);
   double getDynamicRateRatio() const { return dynamicRateRatio_; }
+  void setDcBlockerEnabled(bool enabled) { dcBlockerEnabled_ = enabled; }
+  bool isDcBlockerEnabled() const { return dcBlockerEnabled_; }
 
   // 即时存档序列化与反序列化
   void serialize(StateWriter &w) const;
-  bool deserialize(StateReader &r);
+  bool deserialize(StateReader &r, uint32_t version = kSaveStateVersion);
 
   // 调试/测试用：向内部高采样率环形段直接注入一帧前的测试配置并刷新
   static constexpr uint32_t CPU_CLOCK_HZ = 16'777'216;
@@ -110,7 +112,7 @@ private:
   AudioFIFO fifoA;
   AudioFIFO fifoB;
 
-  // 声道 1 & 2（方波 + 简易包络与长度）
+  // 声道 1 & 2（方波 + 包络/长度 + Channel 1 扫频与 DAC 状态）
   struct SquareChannel {
     bool enabled = false;
     bool lengthEnabled = false;
@@ -123,9 +125,16 @@ private:
     int timer = 0;
     int dutyStep = 0;
     int duty = 0;
+    int sweepPeriod = 0;
+    int sweepTimer = 0;
+    int sweepShift = 0;
+    bool sweepNegate = false;
+    bool sweepEnabled = false;
+    int sweepShadowFreq = 0;
+    bool dacEnabled = true;
   } square1, square2;
 
-  // 声道 3（可编程波形 RAM）
+  // 声道 3（可编程波形 RAM：支持 32 步单 Bank 与 64 步双 Bank 模式）
   struct WaveChannel {
     bool enabled = false;
     bool lengthEnabled = false;
@@ -135,7 +144,9 @@ private:
     int pos = 0;
     int volumeCode = 0;
     bool forceVolume75 = false;
-    uint8_t waveRam[16] = {};
+    bool dimension64 = false; // SOUND3CNT_L bit5: 0=32步单Bank, 1=64步双Bank
+    int playBank = 0;         // SOUND3CNT_L bit6: 当前播放 Bank (0 或 1)
+    uint8_t waveRam[2][16] = {};
   } wave3;
 
   // 声道 4（LFSR 噪声）
@@ -152,6 +163,7 @@ private:
     uint16_t lfsr = 0x7FFF;
     int divisorShift = 0;
     int divisorCode = 0;
+    bool dacEnabled = true;
   } noise4;
 
   // 512 Hz 帧序列器分频计时
@@ -178,10 +190,20 @@ private:
 
   // 预分配的多相重采样工作数组
   std::vector<int> inOffsets_;
+  std::vector<uint8_t> phaseIndices_;
   std::vector<float> coeffsPerOut_;
   std::vector<float> outL_;
   std::vector<float> outR_;
 
+  // 可选一阶隔直高通滤波器状态
+  bool dcBlockerEnabled_ = false;
+  float dcPrevInL_ = 0.0f;
+  float dcPrevOutL_ = 0.0f;
+  float dcPrevInR_ = 0.0f;
+  float dcPrevOutR_ = 0.0f;
+
+  int calcSweepFrequency();
+  void stepSweep();
   void tickFrameSequencer();
   void stepPSGStep128(float &s1, float &s2, float &s3, float &s4);
   void mixSegment();

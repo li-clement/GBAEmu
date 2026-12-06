@@ -7,6 +7,10 @@
 #include <cmath>
 #include <cstring>
 
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
+
 namespace Core {
 
 namespace {
@@ -133,12 +137,46 @@ void APU::reset() {
   mixedHistR_.reserve(4096);
 
   inOffsets_.reserve(1024);
+  phaseIndices_.reserve(1024);
   coeffsPerOut_.reserve(1024 * FIR_TAPS);
   outL_.reserve(1024);
   outR_.reserve(1024);
 
+  dcPrevInL_ = 0.0f;
+  dcPrevOutL_ = 0.0f;
+  dcPrevInR_ = 0.0f;
+  dcPrevOutR_ = 0.0f;
+
   outputBuffer.clear();
   outputBuffer.reserve(2048);
+}
+
+int APU::calcSweepFrequency() {
+  const int delta = square1.sweepShadowFreq >> square1.sweepShift;
+  const int newFreq = square1.sweepNegate ? (square1.sweepShadowFreq - delta)
+                                          : (square1.sweepShadowFreq + delta);
+  if (newFreq > 2047) {
+    square1.enabled = false;
+  }
+  return newFreq;
+}
+
+void APU::stepSweep() {
+  if (square1.sweepTimer > 0) {
+    --square1.sweepTimer;
+  }
+  if (square1.sweepTimer == 0) {
+    square1.sweepTimer = (square1.sweepPeriod > 0) ? square1.sweepPeriod : 8;
+    if (square1.sweepEnabled && square1.sweepPeriod > 0) {
+      const int newFreq = calcSweepFrequency();
+      if (newFreq >= 0 && newFreq <= 2047 && square1.sweepShift > 0) {
+        square1.sweepShadowFreq = newFreq;
+        square1.frequency = newFreq;
+        // 硬件规范：回写新频率后需以新基准再做一次溢出检查
+        calcSweepFrequency();
+      }
+    }
+  }
 }
 
 void APU::tickFrameSequencer() {
@@ -157,7 +195,7 @@ void APU::tickFrameSequencer() {
     stepLength(square2);
     stepLength(wave3);
     stepLength(noise4);
-    // 简化 Sweep 处理保留兼容
+    stepSweep();
     break;
   case 7:
     stepEnvelope(square1);
@@ -206,15 +244,21 @@ void APU::stepPSGStep128(float &s1, float &s2, float &s3, float &s4) {
     s2 = 0.0f;
   }
 
-  // 3. 波形通道 3（注意仅在 SOUNDCNT3_L bit7 开启时输出）
+  // 3. 波形通道 3（支持 32 步单 Bank 与 64 步双 Bank 自动翻转，仅在 SOUNDCNT3_L bit7 开启时输出）
   if (wave3.enabled && (sound3cnt_l & 0x0080)) {
     const int period = std::max(1, (2048 - wave3.frequency) * 64);
     wave3.timer -= CYCLES_PER_INTERNAL_SAMPLE;
     while (wave3.timer <= 0) {
       wave3.timer += period;
-      wave3.pos = (wave3.pos + 1) & 31;
+      wave3.pos++;
+      if (wave3.pos >= 32) {
+        wave3.pos = 0;
+        if (wave3.dimension64) {
+          wave3.playBank ^= 1;
+        }
+      }
     }
-    const uint8_t byte = wave3.waveRam[wave3.pos >> 1];
+    const uint8_t byte = wave3.waveRam[wave3.playBank][wave3.pos >> 1];
     const int nibble = (wave3.pos & 1) ? (byte & 0x0F) : ((byte >> 4) & 0x0F);
     float centered = (static_cast<float>(nibble) - 7.5f) / 7.5f;
     float volMul = 0.0f;
@@ -300,6 +344,40 @@ void APU::step(int cycles) {
     return;
   }
 
+  // PSG 全空闲快路径（DMA DirectSound 主导或纯等待区间）：按段批量填充避免逐样本虚耗
+  if (!square1.enabled && !square2.enabled && !wave3.enabled && !noise4.enabled) {
+    frameSeqCycles_ +=
+        static_cast<int>(newInternalSamples) * CYCLES_PER_INTERNAL_SAMPLE;
+    while (frameSeqCycles_ >= 32768) {
+      frameSeqCycles_ -= 32768;
+      tickFrameSequencer();
+    }
+
+    const float dsASample = static_cast<float>(fifoA.lastSample) / 128.0f;
+    const float dsBSample = static_cast<float>(fifoB.lastSample) / 128.0f;
+    uint32_t remaining = newInternalSamples;
+    while (remaining > 0) {
+      const int chunk = static_cast<int>(std::min<uint32_t>(
+          remaining, static_cast<uint32_t>(kMaxSegmentSamples - segLen_)));
+      for (int ch = 0; ch < 4; ++ch) {
+        std::memset(segChannels_ +
+                        static_cast<size_t>(ch) * kMaxSegmentSamples + segLen_,
+                    0, static_cast<size_t>(chunk) * sizeof(float));
+      }
+      std::fill_n(segChannels_ + 4 * kMaxSegmentSamples + segLen_, chunk,
+                  dsASample);
+      std::fill_n(segChannels_ + 5 * kMaxSegmentSamples + segLen_, chunk,
+                  dsBSample);
+      segLen_ += chunk;
+      remaining -= static_cast<uint32_t>(chunk);
+      if (segLen_ == kMaxSegmentSamples) {
+        mixSegment();
+        processResample();
+      }
+    }
+    return;
+  }
+
   for (uint32_t i = 0; i < newInternalSamples; ++i) {
     float s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f;
     stepPSGStep128(s1, s2, s3, s4);
@@ -357,6 +435,97 @@ void APU::mixSegment() {
       mixMatrix[6 + 5] = dsBVol; // FIFO B 右声道
   }
 
+  const auto backend = Core::Accel::getActiveBackend();
+  const bool fastZeroCopy =
+      (backend == Core::Accel::Backend::Auto ||
+       backend == Core::Accel::Backend::NEON ||
+       backend == Core::Accel::Backend::Scalar);
+
+  const size_t oldSize = mixedHistL_.size();
+  mixedHistL_.resize(oldSize + static_cast<size_t>(segLen_));
+  mixedHistR_.resize(oldSize + static_cast<size_t>(segLen_));
+
+  if (fastZeroCopy) {
+    float *dstL = mixedHistL_.data() + oldSize;
+    float *dstR = mixedHistR_.data() + oldSize;
+    const auto t0 = std::chrono::steady_clock::now();
+
+    if (!masterOn) {
+      std::memset(dstL, 0, static_cast<size_t>(segLen_) * sizeof(float));
+      std::memset(dstR, 0, static_cast<size_t>(segLen_) * sizeof(float));
+    } else {
+      bool anyNonZero = false;
+      int i = 0;
+#ifdef __ARM_NEON
+      if (backend != Core::Accel::Backend::Scalar) {
+        uint32x4_t nzMask = vdupq_n_u32(0);
+        for (; i + 8 <= segLen_; i += 8) {
+          float32x4_t accL0 = vdupq_n_f32(0.0f);
+          float32x4_t accL1 = vdupq_n_f32(0.0f);
+          float32x4_t accR0 = vdupq_n_f32(0.0f);
+          float32x4_t accR1 = vdupq_n_f32(0.0f);
+          for (int ch = 0; ch < 6; ++ch) {
+            const float wL = mixMatrix[ch];
+            const float wR = mixMatrix[6 + ch];
+            if (wL == 0.0f && wR == 0.0f)
+              continue;
+            const float *src =
+                segChannels_ + static_cast<size_t>(ch) * kMaxSegmentSamples + i;
+            const float32x4_t s0 = vld1q_f32(src);
+            const float32x4_t s1 = vld1q_f32(src + 4);
+            if (wL != 0.0f) {
+              accL0 = vfmaq_n_f32(accL0, s0, wL);
+              accL1 = vfmaq_n_f32(accL1, s1, wL);
+            }
+            if (wR != 0.0f) {
+              accR0 = vfmaq_n_f32(accR0, s0, wR);
+              accR1 = vfmaq_n_f32(accR1, s1, wR);
+            }
+          }
+          vst1q_f32(dstL + i, accL0);
+          vst1q_f32(dstL + i + 4, accL1);
+          vst1q_f32(dstR + i, accR0);
+          vst1q_f32(dstR + i + 4, accR1);
+          nzMask = vorrq_u32(nzMask, vmvnq_u32(vceqzq_f32(accL0)));
+          nzMask = vorrq_u32(nzMask, vmvnq_u32(vceqzq_f32(accL1)));
+          nzMask = vorrq_u32(nzMask, vmvnq_u32(vceqzq_f32(accR0)));
+          nzMask = vorrq_u32(nzMask, vmvnq_u32(vceqzq_f32(accR1)));
+        }
+        if (vmaxvq_u32(nzMask) != 0u) {
+          anyNonZero = true;
+        }
+      }
+#endif
+      for (; i < segLen_; ++i) {
+        float l = 0.0f;
+        float r = 0.0f;
+        for (int ch = 0; ch < 6; ++ch) {
+          const float s =
+              segChannels_[static_cast<size_t>(ch) * kMaxSegmentSamples + i];
+          l += s * mixMatrix[ch];
+          r += s * mixMatrix[6 + ch];
+        }
+        dstL[i] = l;
+        dstR[i] = r;
+        if (l != 0.0f || r != 0.0f) {
+          anyNonZero = true;
+        }
+      }
+      if (anyNonZero) {
+        historyNonZero_ = true;
+      }
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    Core::Accel::recordOpTime(
+        backend, false,
+        static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0)
+                .count()));
+    segLen_ = 0;
+    return;
+  }
+
   const float *srcPtr = segChannels_;
   if (segLen_ < kMaxSegmentSamples) {
     // 紧密打包 6 x segLen_，确保与 AccelOps::mixAudioChannels 的步长契约严格一致
@@ -373,14 +542,11 @@ void APU::mixSegment() {
                                                tmpMixL_, tmpMixR_);
   const auto t1 = std::chrono::steady_clock::now();
   Core::Accel::recordOpTime(
-      Core::Accel::getActiveBackend(), false,
+      backend, false,
       static_cast<uint64_t>(
           std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0)
               .count()));
 
-  const size_t oldSize = mixedHistL_.size();
-  mixedHistL_.resize(oldSize + static_cast<size_t>(segLen_));
-  mixedHistR_.resize(oldSize + static_cast<size_t>(segLen_));
   std::memcpy(mixedHistL_.data() + oldSize, tmpMixL_,
               static_cast<size_t>(segLen_) * sizeof(float));
   std::memcpy(mixedHistR_.data() + oldSize, tmpMixR_,
@@ -413,46 +579,173 @@ void APU::processResample() {
   }
 
   if (outCount > 0) {
+    const auto backend = Core::Accel::getActiveBackend();
+    const bool fastStereoFir =
+        (backend == Core::Accel::Backend::Auto ||
+         backend == Core::Accel::Backend::NEON ||
+         backend == Core::Accel::Backend::Scalar);
+
     inOffsets_.resize(static_cast<size_t>(outCount));
-    coeffsPerOut_.resize(static_cast<size_t>(outCount) * FIR_TAPS);
     outL_.resize(static_cast<size_t>(outCount));
     outR_.resize(static_cast<size_t>(outCount));
 
-    for (int i = 0; i < outCount; ++i) {
-      const int base = static_cast<int>(resamplePhaseNum_ / SAMPLE_RATE_HZ);
-      const uint64_t rem = resamplePhaseNum_ % SAMPLE_RATE_HZ;
-      const int phase =
-          static_cast<int>((rem * POLYPHASE_COUNT) / SAMPLE_RATE_HZ);
-      inOffsets_[static_cast<size_t>(i)] = base;
-      std::memcpy(coeffsPerOut_.data() + static_cast<size_t>(i) * FIR_TAPS,
-                  polyTable[static_cast<size_t>(phase)].data(),
-                  FIR_TAPS * sizeof(float));
-      resamplePhaseNum_ += phaseStep;
-    }
+    if (fastStereoFir) {
+      phaseIndices_.resize(static_cast<size_t>(outCount));
+      for (int i = 0; i < outCount; ++i) {
+        const int base = static_cast<int>(resamplePhaseNum_ / SAMPLE_RATE_HZ);
+        const uint64_t rem = resamplePhaseNum_ % SAMPLE_RATE_HZ;
+        const int phase =
+            static_cast<int>((rem * POLYPHASE_COUNT) / SAMPLE_RATE_HZ);
+        inOffsets_[static_cast<size_t>(i)] = base;
+        phaseIndices_[static_cast<size_t>(i)] = static_cast<uint8_t>(phase);
+        resamplePhaseNum_ += phaseStep;
+      }
 
-    const auto &ops = Core::Accel::getActiveOps();
-    const auto t0 = std::chrono::steady_clock::now();
-    ops.resampleFIR(outCount, FIR_TAPS, mixedHistL_.data(), inOffsets_.data(),
-                    coeffsPerOut_.data(), outL_.data());
-    ops.resampleFIR(outCount, FIR_TAPS, mixedHistR_.data(), inOffsets_.data(),
-                    coeffsPerOut_.data(), outR_.data());
-    const auto t1 = std::chrono::steady_clock::now();
-    Core::Accel::recordOpTime(
-        Core::Accel::getActiveBackend(), false,
-        static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0)
-                .count()));
+      const float *histL = mixedHistL_.data();
+      const float *histR = mixedHistR_.data();
+      const auto t0 = std::chrono::steady_clock::now();
+#ifdef __ARM_NEON
+      if (backend != Core::Accel::Backend::Scalar) {
+        // 左右声道耦合查表：每个输出样本仅读取一次 64 抽头系数并同时卷积 L/R
+        for (int i = 0; i < outCount; ++i) {
+          const int off = inOffsets_[static_cast<size_t>(i)];
+          const float *c =
+              polyTable[phaseIndices_[static_cast<size_t>(i)]].data();
+          const float *xL = histL + off;
+          const float *xR = histR + off;
+          float32x4_t accL0 = vdupq_n_f32(0.0f), accL1 = vdupq_n_f32(0.0f);
+          float32x4_t accL2 = vdupq_n_f32(0.0f), accL3 = vdupq_n_f32(0.0f);
+          float32x4_t accR0 = vdupq_n_f32(0.0f), accR1 = vdupq_n_f32(0.0f);
+          float32x4_t accR2 = vdupq_n_f32(0.0f), accR3 = vdupq_n_f32(0.0f);
+          for (int k = 0; k < FIR_TAPS; k += 16) {
+            const float32x4_t c0 = vld1q_f32(c + k);
+            const float32x4_t c1 = vld1q_f32(c + k + 4);
+            const float32x4_t c2 = vld1q_f32(c + k + 8);
+            const float32x4_t c3 = vld1q_f32(c + k + 12);
+            accL0 = vfmaq_f32(accL0, c0, vld1q_f32(xL + k));
+            accR0 = vfmaq_f32(accR0, c0, vld1q_f32(xR + k));
+            accL1 = vfmaq_f32(accL1, c1, vld1q_f32(xL + k + 4));
+            accR1 = vfmaq_f32(accR1, c1, vld1q_f32(xR + k + 4));
+            accL2 = vfmaq_f32(accL2, c2, vld1q_f32(xL + k + 8));
+            accR2 = vfmaq_f32(accR2, c2, vld1q_f32(xR + k + 8));
+            accL3 = vfmaq_f32(accL3, c3, vld1q_f32(xL + k + 12));
+            accR3 = vfmaq_f32(accR3, c3, vld1q_f32(xR + k + 12));
+          }
+          const float32x4_t sumL =
+              vaddq_f32(vaddq_f32(accL0, accL1), vaddq_f32(accL2, accL3));
+          const float32x4_t sumR =
+              vaddq_f32(vaddq_f32(accR0, accR1), vaddq_f32(accR2, accR3));
+          outL_[static_cast<size_t>(i)] = vaddvq_f32(sumL);
+          outR_[static_cast<size_t>(i)] = vaddvq_f32(sumR);
+        }
+      } else
+#endif
+      {
+        for (int i = 0; i < outCount; ++i) {
+          const int off = inOffsets_[static_cast<size_t>(i)];
+          const float *c =
+              polyTable[phaseIndices_[static_cast<size_t>(i)]].data();
+          const float *xL = histL + off;
+          const float *xR = histR + off;
+          float sumL = 0.0f;
+          float sumR = 0.0f;
+          for (int k = 0; k < FIR_TAPS; ++k) {
+            const float ck = c[k];
+            sumL += ck * xL[k];
+            sumR += ck * xR[k];
+          }
+          outL_[static_cast<size_t>(i)] = sumL;
+          outR_[static_cast<size_t>(i)] = sumR;
+        }
+      }
+      const auto t1 = std::chrono::steady_clock::now();
+      Core::Accel::recordOpTime(
+          backend, false,
+          static_cast<uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0)
+                  .count()));
+    } else {
+      coeffsPerOut_.resize(static_cast<size_t>(outCount) * FIR_TAPS);
+      for (int i = 0; i < outCount; ++i) {
+        const int base = static_cast<int>(resamplePhaseNum_ / SAMPLE_RATE_HZ);
+        const uint64_t rem = resamplePhaseNum_ % SAMPLE_RATE_HZ;
+        const int phase =
+            static_cast<int>((rem * POLYPHASE_COUNT) / SAMPLE_RATE_HZ);
+        inOffsets_[static_cast<size_t>(i)] = base;
+        std::memcpy(coeffsPerOut_.data() + static_cast<size_t>(i) * FIR_TAPS,
+                    polyTable[static_cast<size_t>(phase)].data(),
+                    FIR_TAPS * sizeof(float));
+        resamplePhaseNum_ += phaseStep;
+      }
+
+      const auto &ops = Core::Accel::getActiveOps();
+      const auto t0 = std::chrono::steady_clock::now();
+      ops.resampleFIR(outCount, FIR_TAPS, mixedHistL_.data(), inOffsets_.data(),
+                      coeffsPerOut_.data(), outL_.data());
+      ops.resampleFIR(outCount, FIR_TAPS, mixedHistR_.data(), inOffsets_.data(),
+                      coeffsPerOut_.data(), outR_.data());
+      const auto t1 = std::chrono::steady_clock::now();
+      Core::Accel::recordOpTime(
+          backend, false,
+          static_cast<uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0)
+                  .count()));
+    }
 
     const size_t baseOut = outputBuffer.size();
     outputBuffer.resize(baseOut + static_cast<size_t>(outCount) * 2u);
     int16_t *dst = outputBuffer.data() + baseOut;
-    for (int i = 0; i < outCount; ++i) {
-      int32_t lVal = static_cast<int32_t>(std::lround(outL_[i] * 32767.0f));
-      int32_t rVal = static_cast<int32_t>(std::lround(outR_[i] * 32767.0f));
-      lVal = std::clamp<int32_t>(lVal, -32768, 32767);
-      rVal = std::clamp<int32_t>(rVal, -32768, 32767);
-      dst[i * 2 + 0] = static_cast<int16_t>(lVal);
-      dst[i * 2 + 1] = static_cast<int16_t>(rVal);
+
+    if (dcBlockerEnabled_) {
+      // 一阶高通隔直滤波：y[n] = x[n] - x[n-1] + 0.995 * y[n-1]
+      constexpr float kDcR = 0.995f;
+      for (int i = 0; i < outCount; ++i) {
+        const float xL = outL_[static_cast<size_t>(i)];
+        const float yL = xL - dcPrevInL_ + kDcR * dcPrevOutL_;
+        dcPrevInL_ = xL;
+        dcPrevOutL_ = yL;
+
+        const float xR = outR_[static_cast<size_t>(i)];
+        const float yR = xR - dcPrevInR_ + kDcR * dcPrevOutR_;
+        dcPrevInR_ = xR;
+        dcPrevOutR_ = yR;
+
+        int32_t lVal =
+            static_cast<int32_t>(std::lround(yL * 32767.0f));
+        int32_t rVal =
+            static_cast<int32_t>(std::lround(yR * 32767.0f));
+        lVal = std::clamp<int32_t>(lVal, -32768, 32767);
+        rVal = std::clamp<int32_t>(rVal, -32768, 32767);
+        dst[i * 2 + 0] = static_cast<int16_t>(lVal);
+        dst[i * 2 + 1] = static_cast<int16_t>(rVal);
+      }
+    } else {
+      int i = 0;
+#ifdef __ARM_NEON
+      if (backend != Core::Accel::Backend::Scalar) {
+        const float32x4_t scale = vdupq_n_f32(32767.0f);
+        for (; i + 4 <= outCount; i += 4) {
+          const float32x4_t fL =
+              vmulq_f32(vld1q_f32(outL_.data() + i), scale);
+          const float32x4_t fR =
+              vmulq_f32(vld1q_f32(outR_.data() + i), scale);
+          const int16x4_t iL = vqmovn_s32(vcvtnq_s32_f32(fL));
+          const int16x4_t iR = vqmovn_s32(vcvtnq_s32_f32(fR));
+          const int16x4x2_t pairs = {{iL, iR}};
+          vst2_s16(dst + i * 2, pairs);
+        }
+      }
+#endif
+      for (; i < outCount; ++i) {
+        int32_t lVal = static_cast<int32_t>(
+            std::lround(outL_[static_cast<size_t>(i)] * 32767.0f));
+        int32_t rVal = static_cast<int32_t>(
+            std::lround(outR_[static_cast<size_t>(i)] * 32767.0f));
+        lVal = std::clamp<int32_t>(lVal, -32768, 32767);
+        rVal = std::clamp<int32_t>(rVal, -32768, 32767);
+        dst[i * 2 + 0] = static_cast<int16_t>(lVal);
+        dst[i * 2 + 1] = static_cast<int16_t>(rVal);
+      }
     }
   }
 
@@ -519,7 +812,7 @@ void APU::getSamples(int16_t *left, int16_t *right) {
 
   float s3 = 0.0f;
   if (wave3.enabled && (sound3cnt_l & 0x0080)) {
-    const uint8_t byte = wave3.waveRam[wave3.pos >> 1];
+    const uint8_t byte = wave3.waveRam[wave3.playBank][wave3.pos >> 1];
     const int nibble = (wave3.pos & 1) ? (byte & 0x0F) : ((byte >> 4) & 0x0F);
     s3 = (static_cast<float>(nibble) - 7.5f) / 7.5f;
   }
@@ -563,7 +856,9 @@ void APU::getSamples(int16_t *left, int16_t *right) {
 uint8_t APU::read8(uint32_t addr) {
   const uint32_t offset = addr - 0x04000000u;
   if (offset >= IO::WAVE_RAM && offset < IO::WAVE_RAM + 16u) {
-    return wave3.waveRam[offset - IO::WAVE_RAM];
+    // CPU 始终访问非当前播放的另一个 Wave Bank
+    const int cpuBank = wave3.playBank ^ 1;
+    return wave3.waveRam[cpuBank][offset - IO::WAVE_RAM];
   }
   const uint16_t value = read16(addr & ~1u);
   return (addr & 1u) ? static_cast<uint8_t>(value >> 8)
@@ -573,7 +868,8 @@ uint8_t APU::read8(uint32_t addr) {
 void APU::write8(uint32_t addr, uint8_t value) {
   const uint32_t offset = addr - 0x04000000u;
   if (offset >= IO::WAVE_RAM && offset < IO::WAVE_RAM + 16u) {
-    wave3.waveRam[offset - IO::WAVE_RAM] = value;
+    const int cpuBank = wave3.playBank ^ 1;
+    wave3.waveRam[cpuBank][offset - IO::WAVE_RAM] = value;
     return;
   }
   const uint32_t aligned = addr & ~1u;
@@ -589,8 +885,9 @@ uint16_t APU::read16(uint32_t addr) {
   const uint32_t offset = (addr - 0x04000000u) & ~1u;
   if (offset >= IO::WAVE_RAM && offset < IO::WAVE_RAM + 16u) {
     const uint32_t idx = offset - IO::WAVE_RAM;
-    return static_cast<uint16_t>(wave3.waveRam[idx]) |
-           (static_cast<uint16_t>(wave3.waveRam[idx + 1]) << 8);
+    const int cpuBank = wave3.playBank ^ 1;
+    return static_cast<uint16_t>(wave3.waveRam[cpuBank][idx]) |
+           (static_cast<uint16_t>(wave3.waveRam[cpuBank][idx + 1]) << 8);
   }
 
   switch (offset) {
@@ -643,14 +940,18 @@ void APU::write16(uint32_t addr, uint16_t value) {
   const uint32_t offset = (addr - 0x04000000u) & ~1u;
   if (offset >= IO::WAVE_RAM && offset < IO::WAVE_RAM + 16u) {
     const uint32_t idx = offset - IO::WAVE_RAM;
-    wave3.waveRam[idx] = static_cast<uint8_t>(value & 0xFFu);
-    wave3.waveRam[idx + 1] = static_cast<uint8_t>((value >> 8) & 0xFFu);
+    const int cpuBank = wave3.playBank ^ 1;
+    wave3.waveRam[cpuBank][idx] = static_cast<uint8_t>(value & 0xFFu);
+    wave3.waveRam[cpuBank][idx + 1] = static_cast<uint8_t>((value >> 8) & 0xFFu);
     return;
   }
 
   switch (offset) {
   case IO::SOUND1CNT_L:
     sound1cnt_l = value;
+    square1.sweepPeriod = (value >> 4) & 7;
+    square1.sweepNegate = ((value >> 3) & 1) != 0;
+    square1.sweepShift = value & 7;
     break;
   case IO::SOUND1CNT_H:
     sound1cnt_h = value;
@@ -659,19 +960,30 @@ void APU::write16(uint32_t addr, uint16_t value) {
     square1.envelopeVolume = (value >> 12) & 0xF;
     square1.envelopeInc = ((value >> 11) & 1) != 0;
     square1.envelopePeriod = (value >> 8) & 7;
+    square1.dacEnabled = (value & 0xF800u) != 0;
+    if (!square1.dacEnabled) {
+      square1.enabled = false;
+    }
     break;
   case IO::SOUND1CNT_X:
     sound1cnt_x = value;
     square1.frequency = value & 0x7FF;
     square1.lengthEnabled = ((value >> 14) & 1) != 0;
     if (value & 0x8000u) {
-      square1.enabled = true;
+      square1.enabled = square1.dacEnabled;
       if (square1.lengthCounter == 0)
         square1.lengthCounter = 64;
       square1.timer = std::max(1, (2048 - square1.frequency) * 128);
       square1.dutyStep = 0;
       square1.envelopeVolume = (sound1cnt_h >> 12) & 0xF;
       square1.envelopeTimer = square1.envelopePeriod;
+      square1.sweepShadowFreq = square1.frequency;
+      square1.sweepTimer = (square1.sweepPeriod > 0) ? square1.sweepPeriod : 8;
+      square1.sweepEnabled =
+          (square1.sweepPeriod != 0 || square1.sweepShift != 0);
+      if (square1.sweepShift != 0) {
+        calcSweepFrequency();
+      }
     }
     break;
   case IO::SOUND2CNT_L:
@@ -681,13 +993,17 @@ void APU::write16(uint32_t addr, uint16_t value) {
     square2.envelopeVolume = (value >> 12) & 0xF;
     square2.envelopeInc = ((value >> 11) & 1) != 0;
     square2.envelopePeriod = (value >> 8) & 7;
+    square2.dacEnabled = (value & 0xF800u) != 0;
+    if (!square2.dacEnabled) {
+      square2.enabled = false;
+    }
     break;
   case IO::SOUND2CNT_H:
     sound2cnt_h = value;
     square2.frequency = value & 0x7FF;
     square2.lengthEnabled = ((value >> 14) & 1) != 0;
     if (value & 0x8000u) {
-      square2.enabled = true;
+      square2.enabled = square2.dacEnabled;
       if (square2.lengthCounter == 0)
         square2.lengthCounter = 64;
       square2.timer = std::max(1, (2048 - square2.frequency) * 128);
@@ -698,6 +1014,8 @@ void APU::write16(uint32_t addr, uint16_t value) {
     break;
   case IO::SOUND3CNT_L:
     sound3cnt_l = value;
+    wave3.dimension64 = ((value >> 5) & 1) != 0;
+    wave3.playBank = (value >> 6) & 1;
     if ((value & 0x0080u) == 0)
       wave3.enabled = false;
     break;
@@ -717,6 +1035,7 @@ void APU::write16(uint32_t addr, uint16_t value) {
         wave3.lengthCounter = 256;
       wave3.timer = std::max(1, (2048 - wave3.frequency) * 64);
       wave3.pos = 0;
+      wave3.playBank = (sound3cnt_l >> 6) & 1;
     }
     break;
   case IO::SOUND4CNT_L:
@@ -725,6 +1044,10 @@ void APU::write16(uint32_t addr, uint16_t value) {
     noise4.envelopeVolume = (value >> 12) & 0xF;
     noise4.envelopeInc = ((value >> 11) & 1) != 0;
     noise4.envelopePeriod = (value >> 8) & 7;
+    noise4.dacEnabled = (value & 0xF800u) != 0;
+    if (!noise4.dacEnabled) {
+      noise4.enabled = false;
+    }
     break;
   case IO::SOUND4CNT_H:
     sound4cnt_h = value;
@@ -733,7 +1056,7 @@ void APU::write16(uint32_t addr, uint16_t value) {
     noise4.divisorShift = (value >> 4) & 0xF;
     noise4.lengthEnabled = ((value >> 14) & 1) != 0;
     if (value & 0x8000u) {
-      noise4.enabled = true;
+      noise4.enabled = noise4.dacEnabled;
       if (noise4.lengthCounter == 0)
         noise4.lengthCounter = 64;
       noise4.lfsr = 0x7FFFu;
@@ -836,7 +1159,7 @@ void APU::serialize(StateWriter &w) const {
   w.writePod(internalCycleAccum_);
 }
 
-bool APU::deserialize(StateReader &r) {
+bool APU::deserialize(StateReader &r, uint32_t version) {
   if (!r.readPod(sound1cnt_l) || !r.readPod(sound1cnt_h) ||
       !r.readPod(sound1cnt_x) || !r.readPod(sound2cnt_l) ||
       !r.readPod(sound2cnt_h) || !r.readPod(sound3cnt_l) ||
@@ -861,10 +1184,116 @@ bool APU::deserialize(StateReader &r) {
   if (!readFifo(fifoA) || !readFifo(fifoB))
     return false;
 
-  if (!r.readPod(square1) || !r.readPod(square2) || !r.readPod(wave3) ||
-      !r.readPod(noise4) || !r.readPod(frameSeqCycles_) ||
-      !r.readPod(frameSeqStep_) || !r.readPod(internalCycleAccum_)) {
-    return false;
+  if (version < 3) {
+    // 兼容旧版 v1/v2 存档格式
+    struct LegacySquareChannel {
+      bool enabled = false;
+      bool lengthEnabled = false;
+      int lengthCounter = 0;
+      int envelopeVolume = 0;
+      int envelopePeriod = 0;
+      int envelopeTimer = 0;
+      bool envelopeInc = false;
+      int frequency = 0;
+      int timer = 0;
+      int dutyStep = 0;
+      int duty = 0;
+    };
+    struct LegacyWaveChannel {
+      bool enabled = false;
+      bool lengthEnabled = false;
+      int lengthCounter = 0;
+      int frequency = 0;
+      int timer = 0;
+      int pos = 0;
+      int volumeCode = 0;
+      bool forceVolume75 = false;
+      uint8_t waveRam[16] = {};
+    };
+    struct LegacyNoiseChannel {
+      bool enabled = false;
+      bool lengthEnabled = false;
+      bool width7 = false;
+      int lengthCounter = 0;
+      int envelopeVolume = 0;
+      int envelopePeriod = 0;
+      int envelopeTimer = 0;
+      bool envelopeInc = false;
+      int timer = 0;
+      uint16_t lfsr = 0x7FFF;
+      int divisorShift = 0;
+      int divisorCode = 0;
+    };
+
+    LegacySquareChannel leg1{}, leg2{};
+    LegacyWaveChannel leg3{};
+    LegacyNoiseChannel leg4{};
+    if (!r.readPod(leg1) || !r.readPod(leg2) || !r.readPod(leg3) ||
+        !r.readPod(leg4)) {
+      return false;
+    }
+
+    auto assignSquare = [](SquareChannel &dst, const LegacySquareChannel &src) {
+      dst = SquareChannel{};
+      dst.enabled = src.enabled;
+      dst.lengthEnabled = src.lengthEnabled;
+      dst.lengthCounter = src.lengthCounter;
+      dst.envelopeVolume = src.envelopeVolume;
+      dst.envelopePeriod = src.envelopePeriod;
+      dst.envelopeTimer = src.envelopeTimer;
+      dst.envelopeInc = src.envelopeInc;
+      dst.frequency = src.frequency;
+      dst.timer = src.timer;
+      dst.dutyStep = src.dutyStep;
+      dst.duty = src.duty;
+      dst.dacEnabled = true;
+    };
+    assignSquare(square1, leg1);
+    square1.sweepPeriod = (sound1cnt_l >> 4) & 7;
+    square1.sweepNegate = ((sound1cnt_l >> 3) & 1) != 0;
+    square1.sweepShift = sound1cnt_l & 7;
+    square1.sweepShadowFreq = square1.frequency;
+
+    assignSquare(square2, leg2);
+
+    wave3 = WaveChannel{};
+    wave3.enabled = leg3.enabled;
+    wave3.lengthEnabled = leg3.lengthEnabled;
+    wave3.lengthCounter = leg3.lengthCounter;
+    wave3.frequency = leg3.frequency;
+    wave3.timer = leg3.timer;
+    wave3.pos = leg3.pos;
+    wave3.volumeCode = leg3.volumeCode;
+    wave3.forceVolume75 = leg3.forceVolume75;
+    wave3.dimension64 = ((sound3cnt_l >> 5) & 1) != 0;
+    wave3.playBank = (sound3cnt_l >> 6) & 1;
+    std::memcpy(wave3.waveRam[0], leg3.waveRam, 16);
+
+    noise4 = NoiseChannel{};
+    noise4.enabled = leg4.enabled;
+    noise4.lengthEnabled = leg4.lengthEnabled;
+    noise4.width7 = leg4.width7;
+    noise4.lengthCounter = leg4.lengthCounter;
+    noise4.envelopeVolume = leg4.envelopeVolume;
+    noise4.envelopePeriod = leg4.envelopePeriod;
+    noise4.envelopeTimer = leg4.envelopeTimer;
+    noise4.envelopeInc = leg4.envelopeInc;
+    noise4.timer = leg4.timer;
+    noise4.lfsr = leg4.lfsr;
+    noise4.divisorShift = leg4.divisorShift;
+    noise4.divisorCode = leg4.divisorCode;
+    noise4.dacEnabled = true;
+
+    if (!r.readPod(frameSeqCycles_) || !r.readPod(frameSeqStep_) ||
+        !r.readPod(internalCycleAccum_)) {
+      return false;
+    }
+  } else {
+    if (!r.readPod(square1) || !r.readPod(square2) || !r.readPod(wave3) ||
+        !r.readPod(noise4) || !r.readPod(frameSeqCycles_) ||
+        !r.readPod(frameSeqStep_) || !r.readPod(internalCycleAccum_)) {
+      return false;
+    }
   }
 
   // 读档后清空 FIR 重叠历史窗与当前帧缓冲，避免产生切换时刻爆音
@@ -873,6 +1302,10 @@ bool APU::deserialize(StateReader &r) {
   historyNonZero_ = false;
   mixedHistL_.assign(FIR_TAPS - 1, 0.0f);
   mixedHistR_.assign(FIR_TAPS - 1, 0.0f);
+  dcPrevInL_ = 0.0f;
+  dcPrevOutL_ = 0.0f;
+  dcPrevInR_ = 0.0f;
+  dcPrevOutR_ = 0.0f;
   outputBuffer.clear();
   return r.ok();
 }

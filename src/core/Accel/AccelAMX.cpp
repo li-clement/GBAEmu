@@ -47,6 +47,11 @@ void amxGenerateAffineGrid(int rows, int cols, const float *pa, const float *pc,
                            int32_t *outTexX, int32_t *outTexY) {
   if (rows <= 0 || cols <= 0)
     return;
+  if (rows < 16) {
+    getNEONOps().generateAffineGrid(rows, cols, pa, pc, refX, refY, outTexX,
+                                    outTexY);
+    return;
+  }
 
   static constexpr float kColBase[16] = {
       0.0f, 1.0f, 2.0f,  3.0f,  4.0f,  5.0f,  6.0f,  7.0f,
@@ -140,6 +145,10 @@ void amxBlendLayersAlpha(size_t count, const int16_t *top, const int16_t *bot,
                          const int16_t *eva, const int16_t *evb, int16_t *out) {
   if (count == 0)
     return;
+  if (count < 4096) {
+    getNEONOps().blendLayersAlpha(count, top, bot, eva, evb, out);
+    return;
+  }
 
   alignas(128) int16_t tmpOut[128];
   alignas(128) int16_t stageTop[128], stageBot[128], stageEa[128], stageEb[128];
@@ -326,7 +335,37 @@ void amxApplyColorMatrixSoA(size_t pixelCount, const float *inR,
 inline void packPanelA32(int mr, int kc, const float *A, int lda,
                          float *packA) {
   if (mr == 32) {
-    for (int kk = 0; kk < kc; ++kk) {
+    int kk = 0;
+    // NEON 4x4 块转置：一次将 4 列 x 32 行向量化写入列主序条带，消除大跨步单点加载开销
+    for (; kk + 4 <= kc; kk += 4) {
+      const float *srcBase = A + kk;
+      float *dstBase = packA + static_cast<size_t>(kk) * 32u;
+      for (int r = 0; r < 32; r += 4) {
+        const float *rp = srcBase + static_cast<size_t>(r) * lda;
+        const float32x4_t r0 = vld1q_f32(rp + 0 * lda);
+        const float32x4_t r1 = vld1q_f32(rp + 1 * lda);
+        const float32x4_t r2 = vld1q_f32(rp + 2 * lda);
+        const float32x4_t r3 = vld1q_f32(rp + 3 * lda);
+
+        const float32x4_t t0 = vtrn1q_f32(r0, r1);
+        const float32x4_t t1 = vtrn2q_f32(r0, r1);
+        const float32x4_t t2 = vtrn1q_f32(r2, r3);
+        const float32x4_t t3 = vtrn2q_f32(r2, r3);
+
+        const float32x4_t c0 = vcombine_f32(vget_low_f32(t0), vget_low_f32(t2));
+        const float32x4_t c1 = vcombine_f32(vget_low_f32(t1), vget_low_f32(t3));
+        const float32x4_t c2 =
+            vcombine_f32(vget_high_f32(t0), vget_high_f32(t2));
+        const float32x4_t c3 =
+            vcombine_f32(vget_high_f32(t1), vget_high_f32(t3));
+
+        vst1q_f32(dstBase + 0 * 32u + r, c0);
+        vst1q_f32(dstBase + 1 * 32u + r, c1);
+        vst1q_f32(dstBase + 2 * 32u + r, c2);
+        vst1q_f32(dstBase + 3 * 32u + r, c3);
+      }
+    }
+    for (; kk < kc; ++kk) {
       float *dst = packA + static_cast<size_t>(kk) * 32u;
       const float *src = A + kk;
       for (int r = 0; r < 32; ++r) {
@@ -436,7 +475,7 @@ void amxGemmFP32(int M, int N, int K, const float *A, int lda, const float *B,
           }
         }
 
-        // 微内核核心循环：4 个 16x16 Z-tile 同步外积
+        // 微内核核心循环：4 个 16x16 Z-tile 同步外积，4 路 K 展开用满 X[0..7]/Y[0..7] 寄存器池
         {
           amx_ldy(amx_ldst_xy(pA, 0, true));
           amx_ldx(amx_ldst_xy(pB, 0, true));
@@ -446,7 +485,42 @@ void amxGemmFP32(int M, int N, int K, const float *A, int lda, const float *B,
           amx_fma32(amx_fma_op(3, 64, 64, false, firstKBlock));
         }
 
-        for (int kk = 1; kk < kc; ++kk) {
+        int kk = 1;
+        for (; kk + 4 <= kc; kk += 4) {
+          const float *pa0 = pA + static_cast<size_t>(kk) * 32u;
+          const float *pb0 = pB + static_cast<size_t>(kk) * 32u;
+
+          amx_ldy(amx_ldst_xy(pa0 + 0 * 32u, 0, true));
+          amx_ldy(amx_ldst_xy(pa0 + 1 * 32u, 2, true));
+          amx_ldy(amx_ldst_xy(pa0 + 2 * 32u, 4, true));
+          amx_ldy(amx_ldst_xy(pa0 + 3 * 32u, 6, true));
+          amx_ldx(amx_ldst_xy(pb0 + 0 * 32u, 0, true));
+          amx_ldx(amx_ldst_xy(pb0 + 1 * 32u, 2, true));
+          amx_ldx(amx_ldst_xy(pb0 + 2 * 32u, 4, true));
+          amx_ldx(amx_ldst_xy(pb0 + 3 * 32u, 6, true));
+
+          amx_fma32(amx_fma_op(0, 0, 0, false, false));
+          amx_fma32(amx_fma_op(1, 64, 0, false, false));
+          amx_fma32(amx_fma_op(2, 0, 64, false, false));
+          amx_fma32(amx_fma_op(3, 64, 64, false, false));
+
+          amx_fma32(amx_fma_op(0, 128, 128, false, false));
+          amx_fma32(amx_fma_op(1, 192, 128, false, false));
+          amx_fma32(amx_fma_op(2, 128, 192, false, false));
+          amx_fma32(amx_fma_op(3, 192, 192, false, false));
+
+          amx_fma32(amx_fma_op(0, 256, 256, false, false));
+          amx_fma32(amx_fma_op(1, 320, 256, false, false));
+          amx_fma32(amx_fma_op(2, 256, 320, false, false));
+          amx_fma32(amx_fma_op(3, 320, 320, false, false));
+
+          amx_fma32(amx_fma_op(0, 384, 384, false, false));
+          amx_fma32(amx_fma_op(1, 448, 384, false, false));
+          amx_fma32(amx_fma_op(2, 384, 448, false, false));
+          amx_fma32(amx_fma_op(3, 448, 448, false, false));
+        }
+
+        for (; kk < kc; ++kk) {
           amx_ldy(amx_ldst_xy(pA + static_cast<size_t>(kk) * 32u, 0, true));
           amx_ldx(amx_ldst_xy(pB + static_cast<size_t>(kk) * 32u, 0, true));
           amx_fma32(amx_fma_op(0, 0, 0, false, false));
@@ -485,6 +559,11 @@ void amxMixAudioChannels(int inSamples, const float *channels6,
                          float *outRight) {
   if (inSamples <= 0)
     return;
+  if (inSamples < 4096) {
+    getNEONOps().mixAudioChannels(inSamples, channels6, mixMatrix, outLeft,
+                                  outRight);
+    return;
+  }
 
   alignas(64) float yCh[6][16]{};
   for (int ch = 0; ch < 6; ++ch) {
@@ -551,6 +630,11 @@ void amxResampleFIR(int outSamples, int taps, const float *inPadded,
                     float *out) {
   if (outSamples <= 0 || taps <= 0)
     return;
+  if (static_cast<size_t>(outSamples) * static_cast<size_t>(taps) < 65536u) {
+    getNEONOps().resampleFIR(outSamples, taps, inPadded, inOffsets,
+                             coeffsPerOut, out);
+    return;
+  }
 
   alignas(128) float xBuf[64], wBuf[64];
   alignas(128) float zOut[4][16];

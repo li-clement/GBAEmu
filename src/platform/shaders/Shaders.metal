@@ -39,61 +39,75 @@ inline uint3 expandColor5u8(uint16_t color15) {
                  (b5 << 3) | (b5 >> 2));
 }
 
-// 片段着色器：采样 + CAS 锐化（inlined，无中间 texture）
+struct FragmentParams {
+    uint casScale;
+    uint lcdColorEnabled;
+    uint pad0;
+    uint pad1;
+};
+
+// 片段着色器：按需单点/CAS 锐化采样 + GPU 侧 LCD 色彩矩阵校准
 fragment float4 fragmentShader(VertexOut in [[ stage_in ]],
                               texture2d<float> colorTexture [[ texture(0) ]],
-                              constant uint &casScale [[buffer(1)]]) {
+                              constant FragmentParams &params [[buffer(1)]]) {
     constexpr sampler textureSampler (mag_filter::nearest,
                                       min_filter::nearest,
                                       address::clamp_to_edge);
 
-    // 3x3 邻域 UV 偏移（单位：纹理坐标）
-    float2 texSize = float2(colorTexture.get_width(),
-                           colorTexture.get_height());
-    float2 stepUV = 1.0 / texSize;
-
     float2 uv = in.textureCoordinate;
+    // 先仅采样中心像素：当 CAS 关闭时省去 4 次邻域纹理读取与对比度计算
+    float3 e = colorTexture.sample(textureSampler, uv).rgb;
 
-    // 邻域 9 点采样（center + 4-directional）
-    float3 b = colorTexture.sample(textureSampler, uv + float2( 0.0, -stepUV.y)).rgb;
-    float3 d = colorTexture.sample(textureSampler, uv + float2(-stepUV.x,  0.0)).rgb;
-    float3 e = colorTexture.sample(textureSampler, uv + float2( 0.0,  0.0)).rgb;
-    float3 f = colorTexture.sample(textureSampler, uv + float2( stepUV.x,  0.0)).rgb;
-    float3 h = colorTexture.sample(textureSampler, uv + float2( 0.0,  stepUV.y)).rgb;
+    if (params.casScale < 16u) {
+        float2 texSize = float2(colorTexture.get_width(),
+                                colorTexture.get_height());
+        float2 stepUV = 1.0 / texSize;
 
-    // CAS off：直接返回原色
-    if (casScale >= 16) return float4(e, 1.0);
+        float3 b = colorTexture.sample(textureSampler, uv + float2( 0.0, -stepUV.y)).rgb;
+        float3 d = colorTexture.sample(textureSampler, uv + float2(-stepUV.x,  0.0)).rgb;
+        float3 f = colorTexture.sample(textureSampler, uv + float2( stepUV.x,  0.0)).rgb;
+        float3 h = colorTexture.sample(textureSampler, uv + float2( 0.0,  stepUV.y)).rgb;
 
-    // Luma 用绿色通道近似（GBA 调色盘图像绿色通道对比度最佳）
-    float bL = b.g, dL = d.g, eL = e.g, fL = f.g, hL = h.g;
+        // Luma 用绿色通道近似（GBA 调色盘图像绿色通道对比度最佳）
+        float bL = b.g, dL = d.g, eL = e.g, fL = f.g, hL = h.g;
 
-    // 对比度检测（噪声/细节感知）
-    float nz = 0.25 * (bL + dL + fL + hL) - eL;
-    float con = abs(nz) * rsqrt(
-        max(max(max(bL, dL), max(eL, fL)), max(hL, 1e-10f)) -
-        min(min(min(bL, dL), min(eL, fL)), hL));
-    nz = 1.0 - 0.5 * saturate(con);
+        // 对比度检测（噪声/细节感知）
+        float nz = 0.25 * (bL + dL + fL + hL) - eL;
+        float con = abs(nz) * rsqrt(
+            max(max(max(bL, dL), max(eL, fL)), max(hL, 1e-10f)) -
+            min(min(min(bL, dL), min(eL, fL)), hL));
+        nz = 1.0 - 0.5 * saturate(con);
 
-    // Ring min/max（用于 lobe 限制）
-    half3 mn4 = min(min(half3(b), half3(d)), min(half3(f), half3(h)));
-    half3 mx4 = max(max(half3(b), half3(d)), max(half3(f), half3(h)));
+        // Ring min/max（用于 lobe 限制）
+        half3 mn4 = min(min(half3(b), half3(d)), min(half3(f), half3(h)));
+        half3 mx4 = max(max(half3(b), half3(d)), max(half3(f), half3(h)));
 
-    // CAS sharpness：0 = 最大锐化，N = 降低 N 档
-    half sharp = exp2(-half(casScale));
+        // CAS sharpness：0 = 最大锐化，N = 降低 N 档
+        half sharp = exp2(-half(params.casScale));
 
-    // lobe 限制计算
-    half hitMin = min(mn4.g, half(e.g)) / max(mx4.g * 4.0h, 1e-10h);
-    half hitMax = (1.0h - max(mx4.g, half(e.g))) / max(mn4.g * 4.0h, 1e-10h);
-    half lobe = max(-hitMin, hitMax);
-    lobe = clamp(lobe, -0.2h, 0.0h) * sharp;
-    lobe *= half(nz);
+        // lobe 限制计算
+        half hitMin = min(mn4.g, half(e.g)) / max(mx4.g * 4.0h, 1e-10h);
+        half hitMax = (1.0h - max(mx4.g, half(e.g))) / max(mn4.g * 4.0h, 1e-10h);
+        half lobe = max(-hitMin, hitMax);
+        lobe = clamp(lobe, -0.2h, 0.0h) * sharp;
+        lobe *= half(nz);
 
-    // 最终输出
-    half3 outRGB = (lobe * (half3(b) + half3(d) + half3(f) + half3(h)) + half3(e))
-                   / (1.0h + 4.0h * lobe);
-    outRGB = clamp(outRGB, 0.0h, 1.0h);
+        half3 outRGB = (lobe * (half3(b) + half3(d) + half3(f) + half3(h)) + half3(e))
+                       / (1.0h + 4.0h * lobe);
+        e = float3(clamp(outRGB, 0.0h, 1.0h));
+    }
 
-    return float4(float3(outRGB), 1.0);
+    if (params.lcdColorEnabled != 0u) {
+        // 与 PPU::kGbaLcdColorMatrix 完全一致的 GBA 物理屏幕色彩矩阵
+        float r = e.r, g = e.g, b = e.b;
+        e = clamp(float3(
+            0.82f * r + 0.12f * g + 0.06f * b,
+            0.04f * r + 0.78f * g + 0.18f * b,
+            0.06f * r + 0.14f * g + 0.80f * b
+        ), 0.0f, 1.0f);
+    }
+
+    return float4(e, 1.0);
 }
 
 // 获取精灵尺寸查找结果（Metal 端辅助内联函数）
@@ -255,6 +269,11 @@ kernel void ppg_compute_shader(texture2d<float, access::write> outTexture [[text
     
     // 获取当前扫描线的全局显示控制寄存器
     uint16_t dispcnt = st.dispcnt;
+    if ((dispcnt & 0x0080u) != 0u) {
+        // DISPCNT bit7: Forced Blank 直接输出纯白
+        outTexture.write(float4(1.0f), gridPos);
+        return;
+    }
     int mode = dispcnt & 0x7;
     bool mapping1D = (dispcnt & (1 << 6)) != 0;
 

@@ -136,3 +136,47 @@ src/core/Accel/
 2. **全维度校验与综合压测报告（`BenchReport.mm` / `make bench-report`）**：
    - `TestCPU` 扩充至 **19 项单元测试**，验证 `Scalar` / `NEON` / `Accelerate` / `AMXDirect` / `Auto` 五后端在原生像素（0 差异）、LCD+3× 超分（最大通道差 `<= 1`）及 APU 64-tap FIR 音频（`<= 1 LSB`）上的端到端一致性。
    - 完整 5 后端端到端（CPU + 分层/OAM行裁剪 PPU + LCD 3×3 + 3× 超分 + 64-tap FIR）120 帧实测对比：`Scalar 38.5 FPS` → `NEON 75.1 FPS (1.95×)` → `AMXDirect 179.8 FPS (4.67×)` → `Accelerate 365.8 FPS (9.50×)` → **`Auto(AMX+NEON) 368.9 FPS (9.59×)`**；2D 可分离卷积 3× 超分峰值 **`946.04 GFLOPS`**（`Accelerate AMX`）。
+
+---
+
+### 阶段 5A：稀疏超分直出、FastMem 页表、模板特化 CPU 与硬件精度全补齐（已落地）
+
+1. **PPU 后处理与超分稀疏直出重构**：
+   - **消除 99% 无效稠密 GEMM**：针对 `PixelSharp`、`LCDGrid` 整数倍放大新增 `upscalePixelSharpInt` 与 `upscaleLcdGridInt`（256 项字节查表 + 整行 `memcpy`）；针对 `Lanczos3` 新增 6-tap 带状分离卷积 `upscaleBandedLanczos3`（有效乘加次数缩减 ~38×）。
+   - **流式原生 RGBA LCD 3×3 色彩校准**：新增 `applyLcdColorMatrixRGBA` 直接在 `[0..255]` 域用 NEON 8 像素并发完成矩阵变换与打包，彻底免除 SoA 拆包/回包往返。
+   - **AMX / Accelerate 路径三通道合批**：将 R/G/B 水平拼接为 `[160 × 720]`，由 3 次垂直小 GEMM 合并为 1 次大 GEMM。
+2. **CPU 解释器微架构加速与 Bus FastMem 页表**：
+   - `Bus` 替换为 `fastReadPtr_[16]` / `fastWritePtr_[16]` 单次查表快路径；ROM 按 2 的幂次（最小 16KB）动态分配并设置 `romMask_` 与失效回调 `CPU::invalidateCodeCache()`。
+   - `CPU` 引入 `busRaw_` 裸指针、扩展细粒度 `thumbTable[1024]`（`opcode >> 6`）与 C++20 编译期模板特化 `opDataProcessingT<I, Op, S>` / `opLoadStoreT<I, P, U, B, W, L>` / Thumb `Format 1~9`，并分离 `runArmLoop` / `runThumbLoop` 紧密内循环，消除分支与标志位计算分支。
+3. **7 项硬件精度修复与两阶段扫描线时序**：
+   - 补齐全部 ARM 指令周期计数 `lastCycles_`；修复 `SBC`/`RSC` `0xFFFFFFFF` 借位溢出及 Thumb 移位/逻辑指令误清 `V`/`C` 标志位。
+   - 新增 ARM `SWP`/`SWPB` 原子交换指令与非对齐 `LDR`/`LDRH`/`LDRSH` 旋转语义。
+   - `GBA` 升级为 `HDraw(960) + HBlank(272)` 两阶段扫描线推进，支持 HBlank IRQ (`0x0002`) 与 DMA `dstAdj == 3`（Increment & Reload）。
+   - 修复 `VBlankIntrWait`/`IntrWait` 按 `intrWaitMask_` 精确等待（SaveState 升级至 v2 并兼容 v1），补齐 `Halt` / `DivArm` / `Sqrt` / `BgAffineSet` / `ObjAffineSet` / `BitUnPack` / `LZ77UnCompVram` / `RLUnComp` 等 HLE BIOS SWI。
+4. **阶段 5A 实测验证（`TestCPU` 24 项全过，Apple M1 Max）**：
+   - **`BenchCore`**：ARM CPU 密集循环从 `88.03 ms` 降至 **`42.40 ms`**（`Bench 1` 总计 `74.79 ms` / **`1,604.5 FPS`**），CPU+Timer+APU 混合仿真从 `189.96 ms` (`631.7 FPS`) 跃升至 **`77.16 ms`**（**`1,555.1 FPS`，2.46× 提速**）。
+   - **`BenchReport Part 1/2`（120 帧完整端到端）**：ARM CPU 密集从 `178.90 ms` (`670.8 FPS`) 降至 **`77.92 ms` (`1,540.0 FPS`)**；`Auto(AMX+NEON)` 的 `Post (ms)` 从 `106.21 ms` 暴降至 **`7.06 ms`（15.0× 提速）**，`Core (ms)` 从 `224.47 ms` 降至 **`116.59 ms`（1.93× 提速）**，总耗时 **`123.65 ms`（等效 `970.5 FPS`，较阶段 4 `362.9 FPS` 再提速 2.67×）**；GPU vs 软件 PPU 维持 **`38,400 / 38,400` 零误差**（Compute `0.0340 ms`）。
+
+---
+
+### 阶段 5B：全栈微架构深度优化、无锁并发架构与硬件精度补齐（已落地）
+
+1. **软件 PPU 深度优化与 `Bus` 4KB 脏页位图（`Bus.h/cpp`、`PPU.h/cpp`）**：
+   - **4KB VRAM 脏页追踪**：在 `Bus` 维护 `vramDirtyPages_`（24 个 4KB 页对应 96KB VRAM，由内联写与 DMA 同步置位）及仿射参考点脏标记 `bgAffineRefDirty_`。
+   - **对象属性单行预解码与 4bpp 零跳过**：新增 128 项栈友好的 `DecodedObj` 缓存免除每像素重复解包 OAM；`renderBackgroundLayer` / `renderBackgroundLayerLayered` 引入 4bpp 32-bit 读取与全零透明 tile 行整段跳过。
+   - **混合快路径与硬件行为补齐**：`!needBlending && anyWinEnabled` 时跳过 `resolveScanlineBlending` 并新增整型快路径；补齐 `DISPCNT` bit7 Forced Blank（纯白输出）与 Mode 2/3~5 扫描线内部仿射基准逐行步进及寄存器写入重载。
+2. **APU 零拷贝混音、立体声耦合 NEON FIR 与硬件音色补齐（`APU.h/cpp`、`SaveState.h`、`GBA.cpp`）**：
+   - **零拷贝与耦合采样**：`Auto/NEON/Scalar` 后端启用零拷贝就地混音直接写入 `mixedHistL_/R_`，重采样改为 `uint8_t` 相位索引 `phaseIndices_`（每样本仅查一次 64-tap 系数同时卷积 L/R，NEON 四向量 `vqmovn` + `vst2_s16` 交织输出）；新增 PSG 全空闲段批量快路径。
+   - **硬件特性与可选隔直**：补齐 Channel 1 硬件 Sweep 周期步进与 `> 2047` 自动停机、Channel 3 双 Bank 64 步 Wave RAM 切换（CPU 始终访问 `playBank ^ 1`）、Ch1/2/4 DAC 禁用检查与可选一阶高通 DC Blocker（GUI 开启、单测默认关闭）；SaveState 升级至 **v3** 并向后兼容加载 **v1/v2** 存档。
+3. **AMX 与 NEON 算子微内核优化（`AMXIntrinsics.h`、`AccelAMX.cpp`、`AccelNEON.cpp`）**：
+   - **拆分 MEM/ALU clobber**：仅在 `ld`/`st` 保留 `"memory"` clobber，去除 `amx_fma32`/`amx_mac16`/`amx_fma16` 的 `"memory"` clobber 消除内循环寄存器溢出。
+   - **4 路 K 展开与小规模路由**：`amxGemmFP32` 主循环按 K 4 路展开用满 `X[0..7]/Y[0..7]`，配合 NEON 4×4 `packPanelA32` 块转置；小规模 `rows < 16` / `count < 4096` 自动低开销回退 NEON；`neonGenerateAffineGrid` 升级至 16 列四路展开。
+4. **无锁并发、增量 GPU 同步与 Shader 升级（`RingBuffer.h`、`Shaders.metal`、`MetalView.mm`、`Main.mm`、`Makefile`）**：
+   - **SPSC 无锁音频与 2 的幂次缓冲**：`RingBuffer` 容量对齐至 2 的幂次（`& mask_` 替换 `%`），新增无锁 `requestClear()`，彻底移除 `MetalView` 的 `_audioLock`。
+   - **线程模型与增量快照**：`_emulationQueue` 提升至 `QOS_CLASS_USER_INTERACTIVE`；信号量（`_freeUpscaledSem`/`_freeGpuSnapSem`）替代 `200us` 轮询等待；`_cachedRomPath` 免除 UI 菜单读取 `_coreLock` 阻塞；`MetalGPU` 快照与按 `_vramSlotDirtyMask[3]` 4KB 增量 VRAM 拷贝迁入仿真线程，渲染线程做到 **零 `_coreLock`、零 `memcpy`**。
+   - **Shader / 显示与 PGO**：`FragmentParams` 支持 CAS 禁用时跳过 4 邻域采样并内置 GPU 侧 3×3 GBA LCD 色彩校准（解锁 `MetalGPU` 模式 LCD 菜单），`ppg_compute_shader` 支持 Forced Blank，渲染通道强制严格 3:2 居中黑边视口；`Makefile` 新增三阶段 `make pgo` 目标。
+5. **阶段 5B 实测验证（`TestCPU` 28 项全过，Apple M1 Max，`make pgo` 验证通过）**：
+   - **`TestCPU`**：新增 Forced Blank + 4KB VRAM 脏页 + 仿射步进、APU Sweep/双Bank/DAC/DC Blocker、`RingBuffer` 2 次幂+无锁清空、AMXDirect 4 路 GEMM 精度共 4 项单测，总计 **28 / 28 全部通过（`All Tests Passed!`）**，0 新增编译警告。
+   - **`BenchCore [Bench 4]` 软件 PPU（900 帧）**：从阶段 5A 的 `90.66 ms`（`Mode0=60.15 ms, Mode2=23.10 ms, Mode3=7.41 ms`）降至 **`55.22 ms`**（`Mode0=30.51 ms [1.97×], Mode2=19.25 ms, Mode3=5.46 ms`，整体 **1.64× 提速**）；`Bench 1` 达 `76.08 ms`（`1,577.3 FPS`），`Bench 5` DMA3 达 **`72.07 GB/s`**。
+   - **`BenchAccel`**：Bench A `Auto(AMX+NEON)` 仿射网格降至 **`7.64 us`**（`NEON 8.20 us`，较阶段 5A `11.70 us` 大幅提速）；Bench D `Auto(AMX+NEON)` 峰值达 **`955.00 GFLOPS`**、`AMXDirect` 提升至 **`278.61 GFLOPS`**（最高测得 **`317.40 GFLOPS`**）；Bench E `Auto`/`AMXDirect` FIR 混音+重采样降至 **`8.47 us`**。
+   - **`BenchReport Part 2/3`（120 帧完整端到端）**：`Auto(AMX+NEON)` `Core` 降至 **`109.93 ms`**，`Post` **`7.00 ms`**，总计 **`116.93 ms`（等效 `1,026.3 FPS`）**，`NEON` 达 **`116.52 ms`（`1,029.9 FPS`）**，`AMXDirect Core` 从 `248.16 ms` 降至 **`186.11 ms`**；GPU vs 软件 PPU 维持 **`38,400 / 38,400` 像素零误差**（Compute **`0.0396 ms`**）。

@@ -74,161 +74,131 @@ public:
     return off;
   }
 
-  // 高速内联内存访问（热路径直接命中，带副作用/特殊页走慢路径）
+  // 高速 FastMem 页表内联内存访问（热路径单次查表命中，带副作用/VRAM/特殊页回落）
   inline uint8_t read8(uint32_t addr) {
-    switch (addr >> 24) {
-    case 0x02:
-      return wram_board[addr & 0x3FFFFu];
-    case 0x03:
-      return wram_chip[addr & 0x7FFFu];
-    case 0x05:
-      return palette[addr & 0x3FFu];
-    case 0x06:
-      return vram[mirrorVRAM(addr)];
-    case 0x07:
-      return oam[addr & 0x3FFu];
-    case 0x08:
-    case 0x09:
-    case 0x0A:
-    case 0x0B:
-    case 0x0C:
-      return rom[addr & 0x01FFFFFFu];
-    case 0x0D:
-      if (!hasEEPROM_)
-        return rom[addr & 0x01FFFFFFu];
-      return read8Slow(addr);
-    default:
-      return read8Slow(addr);
+    const uint32_t page = addr >> 24;
+    if (page < 16u) [[likely]] {
+      const uint8_t *ptr = fastReadPtr_[page];
+      if (ptr) [[likely]] {
+        return ptr[addr & fastReadMask_[page]];
+      }
+      if (page == 0x06u) {
+        return vram[mirrorVRAM(addr)];
+      }
     }
+    return read8Slow(addr);
   }
 
   inline uint16_t read16(uint32_t addr) {
-    switch (addr >> 24) {
-    case 0x02:
-      return load16LE(&wram_board[addr & 0x3FFFEu]);
-    case 0x03:
-      return load16LE(&wram_chip[addr & 0x7FFEu]);
-    case 0x05:
-      return load16LE(&palette[addr & 0x3FEu]);
-    case 0x06:
-      return load16LE(&vram[mirrorVRAM(addr) & ~1u]);
-    case 0x07:
-      return load16LE(&oam[addr & 0x3FEu]);
-    case 0x08:
-    case 0x09:
-    case 0x0A:
-    case 0x0B:
-    case 0x0C:
-      return load16LE(&rom[addr & 0x01FFFFFEu]);
-    case 0x0D:
-      if (!hasEEPROM_)
-        return load16LE(&rom[addr & 0x01FFFFFEu]);
-      return read16Slow(addr);
-    default:
-      return read16Slow(addr);
+    const uint32_t page = addr >> 24;
+    if (page < 16u) [[likely]] {
+      const uint8_t *ptr = fastReadPtr_[page];
+      if (ptr) [[likely]] {
+        return load16LE(&ptr[addr & fastReadMask_[page] & ~1u]);
+      }
+      if (page == 0x06u) {
+        return load16LE(&vram[mirrorVRAM(addr) & ~1u]);
+      }
     }
+    return read16Slow(addr);
   }
 
   inline uint32_t read32(uint32_t addr) {
-    switch (addr >> 24) {
-    case 0x02:
-      return load32LE(&wram_board[addr & 0x3FFFCu]);
-    case 0x03:
-      return load32LE(&wram_chip[addr & 0x7FFCu]);
-    case 0x05:
-      return load32LE(&palette[addr & 0x3FCu]);
-    case 0x06:
-      return load32LE(&vram[mirrorVRAM(addr) & ~3u]);
-    case 0x07:
-      return load32LE(&oam[addr & 0x3FCu]);
-    case 0x08:
-    case 0x09:
-    case 0x0A:
-    case 0x0B:
-    case 0x0C:
-      return load32LE(&rom[addr & 0x01FFFFFCu]);
-    case 0x0D:
-      if (!hasEEPROM_)
-        return load32LE(&rom[addr & 0x01FFFFFCu]);
-      return read32Slow(addr);
-    default:
-      return read32Slow(addr);
+    const uint32_t page = addr >> 24;
+    if (page < 16u) [[likely]] {
+      const uint8_t *ptr = fastReadPtr_[page];
+      if (ptr) [[likely]] {
+        return load32LE(&ptr[addr & fastReadMask_[page] & ~3u]);
+      }
+      if (page == 0x06u) {
+        return load32LE(&vram[mirrorVRAM(addr) & ~3u]);
+      }
     }
+    return read32Slow(addr);
   }
 
   inline void write8(uint32_t addr, uint8_t value) {
-    switch (addr >> 24) {
-    case 0x02:
-      wram_board[addr & 0x3FFFFu] = value;
-      return;
-    case 0x03:
-      wram_chip[addr & 0x7FFFu] = value;
-      return;
-    case 0x05:
-      palette[addr & 0x3FFu] = value;
-      paletteDirty_ = true;
-      return;
-    case 0x06:
-      vram[mirrorVRAM(addr)] = value;
-      return;
-    case 0x07:
-      oam[addr & 0x3FFu] = value;
-      oamDirty_ = true;
-      return;
-    default:
-      write8Slow(addr, value);
-      return;
+    const uint32_t page = addr >> 24;
+    if (page < 16u) [[likely]] {
+      uint8_t *ptr = fastWritePtr_[page];
+      if (ptr) [[likely]] {
+        ptr[addr & fastWriteMask_[page]] = value;
+        return;
+      }
+      if (page == 0x06u) {
+        const uint32_t off = mirrorVRAM(addr);
+        vram[off] = value;
+        vramDirtyPages_ |= (1u << (off >> 12));
+        return;
+      }
+      if (page == 0x05u) {
+        palette[addr & 0x3FFu] = value;
+        paletteDirty_ = true;
+        return;
+      }
+      if (page == 0x07u) {
+        oam[addr & 0x3FFu] = value;
+        oamDirty_ = true;
+        return;
+      }
     }
+    write8Slow(addr, value);
   }
 
   inline void write16(uint32_t addr, uint16_t value) {
-    switch (addr >> 24) {
-    case 0x02:
-      store16LE(&wram_board[addr & 0x3FFFEu], value);
-      return;
-    case 0x03:
-      store16LE(&wram_chip[addr & 0x7FFEu], value);
-      return;
-    case 0x05:
-      store16LE(&palette[addr & 0x3FEu], value);
-      paletteDirty_ = true;
-      return;
-    case 0x06:
-      store16LE(&vram[mirrorVRAM(addr) & ~1u], value);
-      return;
-    case 0x07:
-      store16LE(&oam[addr & 0x3FEu], value);
-      oamDirty_ = true;
-      return;
-    default:
-      write16Slow(addr, value);
-      return;
+    const uint32_t page = addr >> 24;
+    if (page < 16u) [[likely]] {
+      uint8_t *ptr = fastWritePtr_[page];
+      if (ptr) [[likely]] {
+        store16LE(&ptr[addr & fastWriteMask_[page] & ~1u], value);
+        return;
+      }
+      if (page == 0x06u) {
+        const uint32_t off = mirrorVRAM(addr) & ~1u;
+        store16LE(&vram[off], value);
+        vramDirtyPages_ |= (1u << (off >> 12));
+        return;
+      }
+      if (page == 0x05u) {
+        store16LE(&palette[addr & 0x3FEu], value);
+        paletteDirty_ = true;
+        return;
+      }
+      if (page == 0x07u) {
+        store16LE(&oam[addr & 0x3FEu], value);
+        oamDirty_ = true;
+        return;
+      }
     }
+    write16Slow(addr, value);
   }
 
   inline void write32(uint32_t addr, uint32_t value) {
-    switch (addr >> 24) {
-    case 0x02:
-      store32LE(&wram_board[addr & 0x3FFFCu], value);
-      return;
-    case 0x03:
-      store32LE(&wram_chip[addr & 0x7FFCu], value);
-      return;
-    case 0x05:
-      store32LE(&palette[addr & 0x3FCu], value);
-      paletteDirty_ = true;
-      return;
-    case 0x06:
-      store32LE(&vram[mirrorVRAM(addr) & ~3u], value);
-      return;
-    case 0x07:
-      store32LE(&oam[addr & 0x3FCu], value);
-      oamDirty_ = true;
-      return;
-    default:
-      write32Slow(addr, value);
-      return;
+    const uint32_t page = addr >> 24;
+    if (page < 16u) [[likely]] {
+      uint8_t *ptr = fastWritePtr_[page];
+      if (ptr) [[likely]] {
+        store32LE(&ptr[addr & fastWriteMask_[page] & ~3u], value);
+        return;
+      }
+      if (page == 0x06u) {
+        const uint32_t off = mirrorVRAM(addr) & ~3u;
+        store32LE(&vram[off], value);
+        vramDirtyPages_ |= (1u << (off >> 12));
+        return;
+      }
+      if (page == 0x05u) {
+        store32LE(&palette[addr & 0x3FCu], value);
+        paletteDirty_ = true;
+        return;
+      }
+      if (page == 0x07u) {
+        store32LE(&oam[addr & 0x3FCu], value);
+        oamDirty_ = true;
+        return;
+      }
     }
+    write32Slow(addr, value);
   }
 
   // Special IO methods
@@ -245,13 +215,26 @@ public:
   const uint8_t *getOAMPointer() const { return oam.data(); }
   const uint8_t *getIORegsPointer() const { return io_regs.data(); }
 
-  // 调色板与 OAM 脏标记（供 PPU 维护 RGBA 查找表与行级精灵索引表）
+  // 调色板、OAM、VRAM 4KB 页及仿射参考点脏标记
   inline bool isPaletteDirty() const { return paletteDirty_; }
   inline void clearPaletteDirty() { paletteDirty_ = false; }
   inline void markPaletteDirty() { paletteDirty_ = true; }
   inline bool isOamDirty() const { return oamDirty_; }
   inline void clearOamDirty() { oamDirty_ = false; }
   inline void markOamDirty() { oamDirty_ = true; }
+  inline uint32_t getVramDirtyPages() const { return vramDirtyPages_; }
+  inline uint32_t consumeVramDirtyPages() {
+    const uint32_t d = vramDirtyPages_;
+    vramDirtyPages_ = 0u;
+    return d;
+  }
+  inline void clearVramDirtyPages() { vramDirtyPages_ = 0u; }
+  inline void markAllVramDirty() { vramDirtyPages_ = 0x00FFFFFFu; }
+  inline uint8_t consumeBgAffineRefDirty() {
+    const uint8_t d = bgAffineRefDirty_;
+    bgAffineRefDirty_ = 0u;
+    return d;
+  }
 
   // Fast direct IO access for performance hot paths
   inline uint16_t readIO16Direct(uint16_t offset) const {
@@ -280,7 +263,7 @@ public:
     case 0x0A:
     case 0x0B:
     case 0x0C:
-      mask = 0x01FFFFFFu;
+      mask = romMask_;
       return rom.data();
     default:
       return nullptr;
@@ -297,6 +280,7 @@ public:
   // ROM 数据访问（供存档类型检测使用）
   const uint8_t *getROMData() const { return rom.data(); }
   size_t getROMSize() const { return rom.size(); }
+  uint32_t getROMMask() const { return romMask_; }
 
   // 计算 ROM 指纹（用于防止跨游戏误读即时存档）
   uint32_t computeROMFingerprint() const;
@@ -306,7 +290,7 @@ public:
   bool deserialize(StateReader &r);
 
 private:
-  void initMemoryMap();
+  void initFastPageTables();
 
   uint8_t read8Slow(uint32_t addr);
   uint16_t read16Slow(uint32_t addr);
@@ -315,7 +299,10 @@ private:
   void write16Slow(uint32_t addr, uint16_t value);
   void write32Slow(uint32_t addr, uint32_t value);
 
-  uint8_t *memory_map[256];
+  const uint8_t *fastReadPtr_[16] = {};
+  uint32_t fastReadMask_[16] = {};
+  uint8_t *fastWritePtr_[16] = {};
+  uint32_t fastWriteMask_[16] = {};
 
   std::vector<uint8_t> bios;        // 16KB BIOS
   bool vectorTableWritable_ = true; // 无 BIOS 时可写 0x00-0x3F；有 BIOS 时只读
@@ -325,11 +312,14 @@ private:
   std::vector<uint8_t> palette;     // 1KB Palette RAM
   std::vector<uint8_t> vram;        // 96KB VRAM
   std::vector<uint8_t> oam;         // 1KB OAM
-  std::vector<uint8_t> rom;         // Cartridge ROM (up to 32MB)
+  std::vector<uint8_t> rom;         // Cartridge ROM (按 2 的幂次动态镜像)
+  uint32_t romMask_ = 0x3FFFu;
 
   bool hasEEPROM_ = false;
   bool paletteDirty_ = true;
   bool oamDirty_ = true;
+  uint32_t vramDirtyPages_ = 0x00FFFFFFu; // 24 个 4KB 页位图覆盖 96KB VRAM
+  uint8_t bgAffineRefDirty_ = 0x0Fu;      // bit0:BG2X, bit1:BG2Y, bit2:BG3X, bit3:BG3Y
 
   APU *apu = nullptr;
   Backup *backup = nullptr;

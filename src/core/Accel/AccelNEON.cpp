@@ -15,9 +15,15 @@ void neonGenerateAffineGrid(int rows, int cols, const float *pa,
                             const float *pc, const float *refX,
                             const float *refY, int32_t *outTexX,
                             int32_t *outTexY) {
-  static constexpr float kBaseIdx[4] = {0.0f, 1.0f, 2.0f, 3.0f};
-  const float32x4_t vBaseIdx = vld1q_f32(kBaseIdx);
+  static constexpr float kBaseIdx[16] = {0.0f, 1.0f, 2.0f,  3.0f,  4.0f,  5.0f,
+                                         6.0f, 7.0f, 8.0f,  9.0f, 10.0f, 11.0f,
+                                         12.0f, 13.0f, 14.0f, 15.0f};
+  const float32x4_t vBase0 = vld1q_f32(kBaseIdx + 0);
+  const float32x4_t vBase1 = vld1q_f32(kBaseIdx + 4);
+  const float32x4_t vBase2 = vld1q_f32(kBaseIdx + 8);
+  const float32x4_t vBase3 = vld1q_f32(kBaseIdx + 12);
   const float32x4_t vStep4 = vdupq_n_f32(4.0f);
+  const float32x4_t vStep16 = vdupq_n_f32(16.0f);
 
   for (int r = 0; r < rows; ++r) {
     const float a = pa[r];
@@ -32,14 +38,30 @@ void neonGenerateAffineGrid(int rows, int cols, const float *pa,
     int32_t *dstX = outTexX + static_cast<size_t>(r) * cols;
     int32_t *dstY = outTexY + static_cast<size_t>(r) * cols;
 
-    float32x4_t vCol = vBaseIdx;
+    float32x4_t vCol0 = vBase0;
+    float32x4_t vCol1 = vBase1;
+    float32x4_t vCol2 = vBase2;
+    float32x4_t vCol3 = vBase3;
     int col = 0;
+    // 16 列四路展开以消除迭代间坐标累加的数据依赖延迟
+    for (; col + 16 <= cols; col += 16) {
+      vst1q_s32(dstX + col + 0, vcvtmq_s32_f32(vfmaq_f32(vRx, vA, vCol0)));
+      vst1q_s32(dstX + col + 4, vcvtmq_s32_f32(vfmaq_f32(vRx, vA, vCol1)));
+      vst1q_s32(dstX + col + 8, vcvtmq_s32_f32(vfmaq_f32(vRx, vA, vCol2)));
+      vst1q_s32(dstX + col + 12, vcvtmq_s32_f32(vfmaq_f32(vRx, vA, vCol3)));
+      vst1q_s32(dstY + col + 0, vcvtmq_s32_f32(vfmaq_f32(vRy, vC, vCol0)));
+      vst1q_s32(dstY + col + 4, vcvtmq_s32_f32(vfmaq_f32(vRy, vC, vCol1)));
+      vst1q_s32(dstY + col + 8, vcvtmq_s32_f32(vfmaq_f32(vRy, vC, vCol2)));
+      vst1q_s32(dstY + col + 12, vcvtmq_s32_f32(vfmaq_f32(vRy, vC, vCol3)));
+      vCol0 = vaddq_f32(vCol0, vStep16);
+      vCol1 = vaddq_f32(vCol1, vStep16);
+      vCol2 = vaddq_f32(vCol2, vStep16);
+      vCol3 = vaddq_f32(vCol3, vStep16);
+    }
     for (; col + 4 <= cols; col += 4) {
-      float32x4_t fx = vfmaq_f32(vRx, vA, vCol);
-      float32x4_t fy = vfmaq_f32(vRy, vC, vCol);
-      vst1q_s32(dstX + col, vcvtmq_s32_f32(fx));
-      vst1q_s32(dstY + col, vcvtmq_s32_f32(fy));
-      vCol = vaddq_f32(vCol, vStep4);
+      vst1q_s32(dstX + col, vcvtmq_s32_f32(vfmaq_f32(vRx, vA, vCol0)));
+      vst1q_s32(dstY + col, vcvtmq_s32_f32(vfmaq_f32(vRy, vC, vCol0)));
+      vCol0 = vaddq_f32(vCol0, vStep4);
     }
     for (; col < cols; ++col) {
       const float fc = static_cast<float>(col);

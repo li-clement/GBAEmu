@@ -86,19 +86,53 @@ void GBA::step() {
   checkInterrupts();
 }
 
+void GBA::runCycleSegment(int targetCycles) {
+  lineCyclesConsumed_ = 0;
+  while (lineCyclesConsumed_ < targetCycles) {
+    if (dmaImmediatePending_) {
+      processPendingImmediateDMA();
+    }
+    checkInterrupts();
+
+    int remaining = targetCycles - lineCyclesConsumed_;
+    if (remaining <= 0)
+      break;
+
+    int budget = cyclesUntilNextTimerOverflow(remaining);
+    if (cpu->isHalted()) {
+      advanceSubsystems(budget);
+      continue;
+    }
+
+    inCpuBatch_ = true;
+    cpu->runCycles(budget);
+    inCpuBatch_ = false;
+
+    int tailCycles = cpu->consumeBatchCycles();
+    if (tailCycles > 0) {
+      advanceSubsystems(tailCycles);
+    }
+  }
+
+  if (dmaImmediatePending_) {
+    processPendingImmediateDMA();
+  }
+  syncAPU();
+}
+
 void GBA::stepFrame(uint32_t *buffer, size_t stride) {
   for (int line = 0; line < TOTAL_LINES; line++) {
     // 写入当前扫描线 VCOUNT
     bus->writeIO16Direct(0x006, static_cast<uint16_t>(line));
 
-    // 更新 DISPSTAT 的 VBlank 和 VCount match 标志
+    // 更新 DISPSTAT 的 VBlank、HBlank 和 VCount match 标志
     uint16_t dispstat = bus->readIO16Direct(0x004);
     uint8_t vcountTarget = (dispstat >> 8) & 0xFF;
 
     dispstat &= ~0x7; // 清除 VBlank、HBlank、VCount match 标志
 
-    if (line >= VISIBLE_LINES) {
-      dispstat |= 0x1; // VBlank flag
+    if (line >= VISIBLE_LINES && line < TOTAL_LINES - 1) {
+      dispstat |= 0x1; // VBlank flag（第 227 行硬件自动复位）
     }
 
     if (line == vcountTarget) {
@@ -110,69 +144,9 @@ void GBA::stepFrame(uint32_t *buffer, size_t stride) {
 
     bus->writeIO16Direct(0x004, dispstat);
 
-    // 按事件窗口批量运行 CPU（1232 周期/扫描线）
-    lineCyclesConsumed_ = 0;
-    while (lineCyclesConsumed_ < CYCLES_PER_LINE) {
-      if (dmaImmediatePending_) {
-        processPendingImmediateDMA();
-      }
-      checkInterrupts();
-
-      int remaining = CYCLES_PER_LINE - lineCyclesConsumed_;
-      if (remaining <= 0)
-        break;
-
-      int budget = cyclesUntilNextTimerOverflow(remaining);
-      if (cpu->isHalted()) {
-        advanceSubsystems(budget);
-        continue;
-      }
-
-      inCpuBatch_ = true;
-      cpu->runCycles(budget);
-      inCpuBatch_ = false;
-
-      int tailCycles = cpu->consumeBatchCycles();
-      if (tailCycles > 0) {
-        advanceSubsystems(tailCycles);
-      }
-    }
-
-    // 扫描线结尾确保 DMA/APU 与周期完全同步
-    if (dmaImmediatePending_) {
-      processPendingImmediateDMA();
-    }
-    syncAPU();
-
-    if (line < VISIBLE_LINES) {
-      if (buffer != nullptr) {
-        size_t pixelStride = stride / 4;
-        ppu->renderScanline(line, buffer + (line * pixelStride));
-      } else {
-        ppu->captureScanlineState(line);
-      }
-    }
-
-    // HBlank DMA
-    if (line < VISIBLE_LINES) {
-      uint16_t hdispstat = bus->readIO16Direct(0x004);
-      bus->writeIO16Direct(0x004, hdispstat | 2);
-
-      for (int c = 0; c < 4; c++) {
-        uint16_t regOff = static_cast<uint16_t>(0xB0 + c * 0xC);
-        uint16_t cnt_h = bus->readIO16Direct(regOff + 0xA);
-        if ((cnt_h & 0x8000u) && ((cnt_h >> 12) & 3u) == 2u) {
-          latchDMA(c);
-          if (dma[c].active)
-            transferDMA(c);
-        }
-      }
-    }
-
-    // VBlank 开始时触发 VBlank IRQ 和 DMA
+    // 进入 VBlank（第 160 行行首）时触发 VBlank IRQ 与 VBlank DMA
     if (line == VISIBLE_LINES) {
-      uint16_t dstat = bus->readIO16Direct(0x004);
-      if (dstat & 0x8) {
+      if (dispstat & 0x8) {
         requestInterrupt(0x1); // VBlank IRQ
       }
 
@@ -186,6 +160,40 @@ void GBA::stepFrame(uint32_t *buffer, size_t stride) {
         }
       }
     }
+
+    // Phase 1: HDraw (960 周期)
+    runCycleSegment(CYCLES_HDRAW);
+
+    if (line < VISIBLE_LINES) {
+      if (buffer != nullptr) {
+        size_t pixelStride = stride / 4;
+        ppu->renderScanline(line, buffer + (line * pixelStride));
+      } else {
+        ppu->captureScanlineState(line);
+      }
+    }
+
+    // 进入 HBlank：置位 DISPSTAT HBlank 标志、触发 HBlank IRQ 与可见行 HBlank DMA
+    uint16_t hdispstat = bus->readIO16Direct(0x004);
+    bus->writeIO16Direct(0x004, hdispstat | 0x0002u);
+    if (hdispstat & 0x0010u) {
+      requestInterrupt(0x0002u); // HBlank IRQ
+    }
+
+    if (line < VISIBLE_LINES) {
+      for (int c = 0; c < 4; c++) {
+        uint16_t regOff = static_cast<uint16_t>(0xB0 + c * 0xC);
+        uint16_t cnt_h = bus->readIO16Direct(regOff + 0xA);
+        if ((cnt_h & 0x8000u) && ((cnt_h >> 12) & 3u) == 2u) {
+          latchDMA(c);
+          if (dma[c].active)
+            transferDMA(c);
+        }
+      }
+    }
+
+    // Phase 2: HBlank (272 周期)
+    runCycleSegment(CYCLES_HBLANK);
   }
   if (buffer == nullptr) {
     ppu->updateOamRowTable();
@@ -283,9 +291,9 @@ void GBA::transferDMA(int channel) {
     dstAdj = 2u; // Fixed
   }
 
-  // 快速路径：连续无重叠的同向递增 DMA 块直接使用 memcpy
+  // 快速路径：连续无重叠的同向递增（含 Increment+Reload）DMA 块直接使用 memcpy
   bool copiedFast = false;
-  if (srcAdj == 0u && dstAdj == 0u && !isSoundDMA) {
+  if (srcAdj == 0u && (dstAdj == 0u || dstAdj == 3u) && !isSoundDMA) {
     uint32_t byteLen = run_count * width;
     uint32_t alignMask = (width == 4u) ? ~3u : ~1u;
     uint32_t alignedSad = sad & alignMask;
@@ -321,7 +329,7 @@ void GBA::transferDMA(int channel) {
       else if (srcAdj == 1u)
         sad -= width;
 
-      if (dstAdj == 0u)
+      if (dstAdj == 0u || dstAdj == 3u)
         dad += width;
       else if (dstAdj == 1u)
         dad -= width;
@@ -743,7 +751,7 @@ bool GBA::loadStateFromBytes(const std::vector<uint8_t> &inData,
   if (std::memcmp(hdr.magic, kSaveStateMagic, sizeof(kSaveStateMagic)) != 0) {
     return fail("非法的即时存档格式（魔数不匹配）");
   }
-  if (hdr.version != kSaveStateVersion) {
+  if (hdr.version < 1u || hdr.version > kSaveStateVersion) {
     return fail("即时存档版本不受支持");
   }
   if (hdr.romFingerprint != bus->computeROMFingerprint()) {
@@ -776,11 +784,11 @@ bool GBA::loadStateFromBytes(const std::vector<uint8_t> &inData,
     return fail("读取子系统同步状态失败");
   }
 
-  if (!cpu->deserialize(reader))
+  if (!cpu->deserialize(reader, hdr.version))
     return fail("恢复 CPU 状态失败");
   if (!bus->deserialize(reader))
     return fail("恢复 Bus 内存状态失败");
-  if (!apu->deserialize(reader))
+  if (!apu->deserialize(reader, hdr.version))
     return fail("恢复 APU 音频状态失败");
 
   bool savedHasBackup = false;
