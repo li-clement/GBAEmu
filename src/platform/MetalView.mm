@@ -1,6 +1,8 @@
 #import "MetalView.h"
+#import "CheatLibraryManager.h"
 #include "../core/APU.h"
 #include "../core/Accel/AccelBackend.h"
+#include "../core/CheatEngine.h"
 #include "../core/GBA.h"
 #include "../core/IORegisters.h"
 #import <AudioToolbox/AudioToolbox.h>
@@ -15,7 +17,12 @@
 #include <thread>
 #include <vector>
 
+#include "EmbeddedShaders.h"
 #include "RingBuffer.h"
+
+static NSString *const kSavedBiosDirKey = @"GBAEmu.SavedBiosDirectory";
+static NSString *const kSavedBiosFileKey = @"GBAEmu.SavedBiosFilePath";
+static char kEmulationQueueKey;
 
 // 简单顶点结构
 typedef struct {
@@ -55,6 +62,10 @@ struct FragmentParams {
   dispatch_semaphore_t _freeGpuSnapSem;   // MetalGPU 快照槽位空闲唤醒信号量
   std::atomic<bool> _running;
   std::atomic<bool> _hasEverProducedFrame;
+  std::atomic<bool> _gameLoaded;
+  bool _resourcesReady;
+  bool _emulationStarted;
+  bool _audioStarted;
   bool _tearingDown;
 
   // Audio（SPSC 绝对无锁环形缓冲）
@@ -68,8 +79,13 @@ struct FragmentParams {
   Core::GBA *_gba;
   BOOL _loadedRealROM; // YES = ROM from file (skip test scene), NO = dummy (run
                        // test scene)
+  BOOL _biosLoaded;
+  NSString *_loadedBiosPath;
   NSLock *_romPathLock;
   NSString *_cachedRomPath;
+  NSString *_cachedRomTitle;
+  NSString *_cachedRomGameCode;
+  uint32_t _cachedRomFingerprint;
 
   NSLock *_displayLock; // 保护待显示帧与缓冲交换
   NSLock *_coreLock;    // 保护 GBA 核心状态
@@ -91,6 +107,9 @@ struct FragmentParams {
   std::atomic<NSInteger> _renderMode;
   std::atomic<NSInteger> _upscaleFilterMode;
   std::atomic<bool> _lcdColorEnabled;
+  std::atomic<bool> _cheatsEnabled;
+  std::atomic<uint32_t> _enabledCheatCount;
+  std::atomic<uint32_t> _totalCheatCount;
   std::atomic<uint64_t> _coreTimeNsAccum;
   std::atomic<uint64_t> _postTimeNsAccum;
   std::atomic<uint64_t> _emuTimeNsAccum;
@@ -113,8 +132,9 @@ struct FragmentParams {
     }
 
     self.colorPixelFormat = MTLPixelFormatRGBA8Unorm;
-    self.paused = NO;
-    self.enableSetNeedsDisplay = NO;
+    // 启动默认处于待机展示背景图状态，暂不空转 VSync 渲染循环
+    self.paused = YES;
+    self.enableSetNeedsDisplay = YES;
     self.preferredFramesPerSecond = 60;
     self.delegate = self;
 
@@ -123,7 +143,7 @@ struct FragmentParams {
     _coreLock = [[NSLock alloc] init];
     _perfLock = [[NSLock alloc] init];
     _romPathLock = [[NSLock alloc] init];
-    _frameRequestSem = dispatch_semaphore_create(1); // 初值 1，立即预渲染首帧
+    _frameRequestSem = dispatch_semaphore_create(0); // 待机态初始为 0，加载游戏后按需触发
     _freeUpscaledSem = dispatch_semaphore_create(0);
     _freeGpuSnapSem = dispatch_semaphore_create(0);
     _keyState.store(0x03FFu, std::memory_order_relaxed);
@@ -131,6 +151,13 @@ struct FragmentParams {
     _upscaleFilterMode.store(UpscaleFilterModePixelSharp,
                              std::memory_order_relaxed);
     _lcdColorEnabled.store(false, std::memory_order_relaxed);
+    _cheatsEnabled.store(
+        [[CheatLibraryManager sharedManager] globalCheatsEnabled] ? true
+                                                                  : false,
+        std::memory_order_relaxed);
+    _enabledCheatCount.store(0, std::memory_order_relaxed);
+    _totalCheatCount.store(0, std::memory_order_relaxed);
+    _cachedRomFingerprint = 0u;
     _coreTimeNsAccum.store(0, std::memory_order_relaxed);
     _postTimeNsAccum.store(0, std::memory_order_relaxed);
     _emuTimeNsAccum.store(0, std::memory_order_relaxed);
@@ -138,6 +165,11 @@ struct FragmentParams {
     _gpuTimeNsAccum.store(0, std::memory_order_relaxed);
     _gpuFrameCountAccum.store(0, std::memory_order_relaxed);
     _hasEverProducedFrame.store(false, std::memory_order_relaxed);
+    _gameLoaded.store(false, std::memory_order_relaxed);
+    _resourcesReady = false;
+    _emulationStarted = false;
+    _audioStarted = false;
+    _loadedRealROM = NO;
     _lastPerfSampleTime = std::chrono::steady_clock::now();
     _lastPerfLogTime = _lastPerfSampleTime;
     _lastAccelStats = Core::Accel::getPerfStats();
@@ -153,117 +185,59 @@ struct FragmentParams {
 
     [self buildResources];
     [self buildPipeline];
+    [self registerForDraggedTypes:@[ NSPasteboardTypeFileURL ]];
 
-    // --- 从 rom / bios 目录加载 BIOS 与 ROM ---
-
+    // --- 从 .app Bundle、同级目录、开发根目录或工作目录探测 BIOS 与 ROM ---
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *execPath = [[NSProcessInfo processInfo] arguments][0];
-    NSString *projectRoot = [[execPath stringByDeletingLastPathComponent]
+    NSString *execParent = [[execPath stringByDeletingLastPathComponent]
         stringByDeletingLastPathComponent];
+    NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
+    NSString *bundleParent = [bundlePath stringByDeletingLastPathComponent];
+    NSString *bundleGrandParent =
+        [bundleParent stringByDeletingLastPathComponent];
+    NSString *resourcePath = [[NSBundle mainBundle] resourcePath];
     NSString *cwd = [fm currentDirectoryPath];
-    NSString *romDir = [projectRoot stringByAppendingPathComponent:@"rom"];
-    // 若按可执行文件相对路径找不到 rom，则尝试当前工作目录下的 rom
-    if (![fm fileExistsAtPath:romDir] && cwd.length) {
-      romDir = [cwd stringByAppendingPathComponent:@"rom"];
+
+    NSMutableArray<NSString *> *candidateRoots = [NSMutableArray array];
+    for (NSString *dir in @[
+           resourcePath ?: @"",
+           bundleParent ?: @"",
+           bundleGrandParent ?: @"",
+           execParent ?: @"",
+           cwd ?: @"",
+         ]) {
+      if (dir.length > 0 && ![candidateRoots containsObject:dir]) {
+        [candidateRoots addObject:dir];
+      }
     }
-    NSString *biosDir = [projectRoot stringByAppendingPathComponent:@"bios"];
-    if (![fm fileExistsAtPath:biosDir] && cwd.length) {
-      biosDir = [cwd stringByAppendingPathComponent:@"bios"];
-    }
-    NSString *romPath = [romDir stringByAppendingPathComponent:
-                                    @"Castlevania - Aria of Sorrow (USA).gba"];
-    NSData *romFileData = [NSData dataWithContentsOfFile:romPath];
-    if (!romFileData) {
-      NSError *err = nil;
-      NSArray<NSString *> *contents = [fm contentsOfDirectoryAtPath:romDir
-                                                              error:&err];
-      for (NSString *name in contents) {
-        if ([name.lowercaseString hasSuffix:@".gba"]) {
-          romPath = [romDir stringByAppendingPathComponent:name];
-          romFileData = [NSData dataWithContentsOfFile:romPath];
-          break;
+
+    NSString *romDir = nil;
+    NSString *biosDir = nil;
+    for (NSString *base in candidateRoots) {
+      if (!romDir) {
+        NSString *candRom = [base stringByAppendingPathComponent:@"rom"];
+        BOOL isDir = NO;
+        if ([fm fileExistsAtPath:candRom isDirectory:&isDir] && isDir) {
+          romDir = candRom;
+        }
+      }
+      if (!biosDir) {
+        NSString *candBios = [base stringByAppendingPathComponent:@"bios"];
+        BOOL isDir = NO;
+        if ([fm fileExistsAtPath:candBios isDirectory:&isDir] && isDir) {
+          biosDir = candBios;
         }
       }
     }
-    if (romFileData) {
-      NSLog(@"Loaded ROM from: %@ (%lu bytes)", romPath,
-            (unsigned long)romFileData.length);
-      // 优先从 bios 目录、其次从 rom 目录加载 16KB BIOS（gba_bios.bin 或 bios.bin）
-      NSArray<NSString *> *biosCandidates = @[
-        [biosDir stringByAppendingPathComponent:@"gba_bios.bin"],
-        [biosDir stringByAppendingPathComponent:@"bios.bin"],
-        [romDir stringByAppendingPathComponent:@"gba_bios.bin"],
-        [romDir stringByAppendingPathComponent:@"bios.bin"],
-      ];
-      NSData *biosData = nil;
-      NSString *biosPath = nil;
-      for (NSString *candidate in biosCandidates) {
-        NSData *candidateData = [NSData dataWithContentsOfFile:candidate];
-        if (candidateData && candidateData.length == 16384) {
-          biosData = candidateData;
-          biosPath = candidate;
-          break;
-        } else if (candidateData && candidateData.length > 0) {
-          NSLog(@"Skip BIOS %@: wrong size %lu (expected 16384)", candidate,
-                (unsigned long)candidateData.length);
-        }
-      }
-      if (biosData && biosData.length == 16384) {
-        std::vector<uint8_t> biosVec(biosData.length);
-        memcpy(biosVec.data(), biosData.bytes, biosData.length);
-        _gba->loadBIOS(biosVec);
-        NSLog(@"Loaded BIOS from: %@ (%lu bytes)", biosPath,
-              (unsigned long)biosData.length);
-      }
-      std::vector<uint8_t> romVec(romFileData.length);
-      memcpy(romVec.data(), romFileData.bytes, romFileData.length);
-      _gba->loadROM(romVec);
-      // 传递 ROM 路径用于推导 .sav 与存档槽位路径
-      _gba->setROMPath([romPath UTF8String]);
-      [_romPathLock lock];
-      _cachedRomPath = [romPath copy];
-      [_romPathLock unlock];
-      _gba->loadSave();
-      _loadedRealROM = YES;
-    } else {
-      NSLog(@"No ROM found in rom folder, using dummy ROM");
-      std::vector<uint8_t> romData = {0x2A, 0x00, 0xA0, 0xE3, 0x0A, 0x10,
-                                      0xA0, 0xE3, 0x01, 0x20, 0x80, 0xE0,
-                                      0xFE, 0xFF, 0xFF, 0xEA};
-      _gba->loadROM(romData);
-      _loadedRealROM = NO;
-    }
 
-    // --- PPU TEST SCENE SETUP (only when using dummy ROM; skip for real game
-    // ROM) ---
-    if (!_loadedRealROM) {
-      auto &bus = _gba->getBus();
-      bus.write16(0x04000000, 0x0100);
-      bus.write16(0x04000008, 0x0800);
-      bus.write16(0x05000002, 0x001F);
-      bus.write16(0x05000004, 0x03E0);
-      for (int i = 0; i < 32; i++) {
-        bus.write8(0x06000000 + 32 + i, (i % 2 == 0) ? 0x12 : 0x21);
-      }
-      bus.write16(0x06004000, 0x0001);
-      bus.write16(0x06004002, 0x0001);
-      bus.write16(0x06004000 + 64, 0x0001);
-      for (int i = 0; i < 32; i++) {
-        bus.write8(0x02000000 + i, 0x33);
-      }
-      bus.write32(0x040000D4, 0x02000000);
-      bus.write32(0x040000D8, 0x06010040);
-      bus.write16(0x040000DC, 0x0008);
-      bus.write16(0x040000DE, 0x8400);
-      bus.write16(0x05000206, 0x03E0);
-      bus.write16(0x04000000, 0x1100);
-      bus.write16(0x07000000, 0x001E);
-      bus.write16(0x07000002, 0x001E);
-      bus.write16(0x07000004, 0x0002);
-      bus.write16(0x05000202, 0x7C00);
-    }
+    // 优先从 NSUserDefaults 记住的位置加载 BIOS，其次回退探测本地 bios/ 或 rom/ 目录
+    _biosLoaded = NO;
+    _loadedBiosPath = nil;
+    [self restoreOrProbeBiosWithBiosDir:biosDir romDir:romDir];
 
-    _gba->reset();
+    // 启动默认停留在精美待机界面，不自动加载目录 ROM 或测试场景，等待用户打开/拖放 ROM
+    _loadedRealROM = NO;
 
     // 为 Metal GPU Compute 管线初始化完整的三重共享快照缓冲（无 4KB setBytes 限制与竞态）
     auto &bus = _gba->getBus();
@@ -301,23 +275,29 @@ struct FragmentParams {
       }
     }
 
-    // 只有图形和音频资源都初始化成功后才启动仿真循环。
+    // 记录资源就绪标志，待用户载入 ROM 后按需唤醒音频队列与仿真循环
     _running.store(false, std::memory_order_relaxed);
     _tearingDown = false;
     if (_commandQueue && _computePipelineState && _pipelineState &&
         _audioQueue && _audioRingBuffer && allSnapReady) {
-      _running.store(true, std::memory_order_release);
-      [self startEmulationLoop];
+      _resourcesReady = true;
     } else {
+      _resourcesReady = false;
       NSLog(@"GBAEmu initialization incomplete; emulation loop not started");
     }
   }
   return self;
 }
 
-- (void)dealloc {
+- (void)shutdown {
+  if (_tearingDown)
+    return;
   _tearingDown = true;
   _running.store(false, std::memory_order_release);
+
+  if ([NSThread isMainThread]) {
+    self.paused = YES;
+  }
 
   // 立即唤醒所有可能等待 VSync / 空闲槽位信号量的仿真线程，确保干净退出
   if (_frameRequestSem) {
@@ -330,10 +310,10 @@ struct FragmentParams {
     dispatch_semaphore_signal(_freeGpuSnapSem);
   }
 
-  // The block keeps only a weak reference and exits after observing
-  // _running=false. Wait for it before releasing resources it may access.
-  if (_emulationQueue)
+  // 仅在非仿真队列调用时等待后台仿真任务退出，避免自锁
+  if (_emulationQueue && dispatch_get_specific(&kEmulationQueueKey) == nullptr) {
     dispatch_sync(_emulationQueue, ^{});
+  }
 
   if (_audioQueue) {
     AudioQueueStop(_audioQueue, true);
@@ -342,8 +322,17 @@ struct FragmentParams {
   }
 
   [_coreLock lock];
-  if (_gba) {
+  if (_gba && _loadedRealROM) {
     _gba->saveSave();
+  }
+  [_coreLock unlock];
+}
+
+- (void)dealloc {
+  [self shutdown];
+
+  [_coreLock lock];
+  if (_gba) {
     delete _gba;
     _gba = nullptr;
   }
@@ -405,7 +394,7 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
     return;
   }
 
-  // 创建 3 个各 ~11.6ms 的低延迟音频缓冲（2048 字节 = 1024 int16_t）
+  // 创建 3 个各 ~11.6ms 的低延迟音频缓冲（2048 字节 = 1024 int16_t），暂不在待机阶段启动播放
   int bufferSize = 2048;
   for (int i = 0; i < 3; i++) {
     status = AudioQueueAllocateBuffer(_audioQueue, bufferSize, &_audioBuffers[i]);
@@ -415,23 +404,58 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
       _audioQueue = nullptr;
       return;
     }
-    // Prime with silence
     memset(_audioBuffers[i]->mAudioData, 0, bufferSize);
     _audioBuffers[i]->mAudioDataByteSize = bufferSize;
-    status = AudioQueueEnqueueBuffer(_audioQueue, _audioBuffers[i], 0, NULL);
-    if (status != noErr) {
-      NSLog(@"AudioQueueEnqueueBuffer failed: %d", (int)status);
-      AudioQueueDispose(_audioQueue, true);
-      _audioQueue = nullptr;
-      return;
+  }
+}
+
+- (void)startEmulationIfNeeded {
+  if (!_resourcesReady || _tearingDown)
+    return;
+
+  if (_audioQueue && !_audioStarted) {
+    constexpr int kAudioBufSize = 2048;
+    for (int i = 0; i < 3; ++i) {
+      memset(_audioBuffers[i]->mAudioData, 0, kAudioBufSize);
+      _audioBuffers[i]->mAudioDataByteSize = kAudioBufSize;
+      OSStatus st =
+          AudioQueueEnqueueBuffer(_audioQueue, _audioBuffers[i], 0, NULL);
+      if (st != noErr) {
+        NSLog(@"AudioQueueEnqueueBuffer failed: %d", (int)st);
+        AudioQueueDispose(_audioQueue, true);
+        _audioQueue = nullptr;
+        break;
+      }
+    }
+    if (_audioQueue) {
+      OSStatus st = AudioQueueStart(_audioQueue, NULL);
+      if (st != noErr) {
+        NSLog(@"AudioQueueStart failed: %d", (int)st);
+        AudioQueueDispose(_audioQueue, true);
+        _audioQueue = nullptr;
+      } else {
+        _audioStarted = true;
+      }
     }
   }
 
-  status = AudioQueueStart(_audioQueue, NULL);
-  if (status != noErr) {
-    NSLog(@"AudioQueueStart failed: %d", (int)status);
-    AudioQueueDispose(_audioQueue, true);
-    _audioQueue = nullptr;
+  if (!_emulationStarted) {
+    _emulationStarted = true;
+    _lastPerfSampleTime = std::chrono::steady_clock::now();
+    _lastPerfLogTime = _lastPerfSampleTime;
+    _running.store(true, std::memory_order_release);
+    dispatch_semaphore_signal(_frameRequestSem);
+    [self startEmulationLoop];
+  }
+
+  auto enableDisplay = ^{
+    self.enableSetNeedsDisplay = NO;
+    self.paused = NO;
+  };
+  if ([NSThread isMainThread]) {
+    enableDisplay();
+  } else {
+    dispatch_async(dispatch_get_main_queue(), enableDisplay);
   }
 }
 
@@ -501,6 +525,8 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
       DISPATCH_QUEUE_SERIAL_WITH_AUTORELEASE_POOL, QOS_CLASS_USER_INTERACTIVE,
       0);
   _emulationQueue = dispatch_queue_create("com.gbaemu.core", queueAttr);
+  dispatch_queue_set_specific(_emulationQueue, &kEmulationQueueKey,
+                              &kEmulationQueueKey, nullptr);
   _displayLock = [[NSLock alloc] init];
 
   _audioRingBuffer = new Core::RingBuffer<int16_t>(32768); // 32K samples buffer
@@ -518,15 +544,34 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
 
   [_coreLock lock];
   // 切换 ROM 前保存当前存档
-  _gba->saveSave();
+  if (_loadedRealROM) {
+    _gba->saveSave();
+  }
   _gba->loadROM(data);
+  _gba->getCheats().setEntries({});
+  _gba->getCheats().setEnabled(_cheatsEnabled.load(std::memory_order_acquire));
   _gba->reset();
   _gba->getBus().markAllVramDirty();
+  const std::string titleStr = _gba->getBus().getROMTitle();
+  const std::string codeStr = _gba->getBus().getROMGameCode();
+  const uint32_t fp = _gba->getBus().computeROMFingerprint();
   [_coreLock unlock];
+
+  [_romPathLock lock];
+  _cachedRomPath = nil;
+  _cachedRomTitle = [NSString stringWithUTF8String:titleStr.c_str()] ?: @"";
+  _cachedRomGameCode = [NSString stringWithUTF8String:codeStr.c_str()] ?: @"";
+  _cachedRomFingerprint = fp;
+  [_romPathLock unlock];
+  _enabledCheatCount.store(0u, std::memory_order_release);
+  _totalCheatCount.store(0u, std::memory_order_release);
 
   if (_audioRingBuffer) {
     _audioRingBuffer->requestClear();
   }
+  _loadedRealROM = YES;
+  _gameLoaded.store(true, std::memory_order_release);
+  [self startEmulationIfNeeded];
 }
 
 - (void)loadROM:(NSData *)romData fromPath:(NSString *)path {
@@ -540,26 +585,242 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
 
   [_coreLock lock];
   // 切换 ROM 前保存当前存档
-  _gba->saveSave();
+  if (_loadedRealROM) {
+    _gba->saveSave();
+  }
   _gba->setROMPath([path UTF8String]);
   _gba->loadROM(data);
   // loadROM 内部会自动检测存档类型，但需要在 setROMPath 后调用 loadSave
   _gba->loadSave();
+  _gba->getCheats().setEntries({});
+  _gba->getCheats().setEnabled(_cheatsEnabled.load(std::memory_order_acquire));
   _gba->reset();
   _gba->getBus().markAllVramDirty();
+  const std::string titleStr = _gba->getBus().getROMTitle();
+  const std::string codeStr = _gba->getBus().getROMGameCode();
+  const uint32_t fp = _gba->getBus().computeROMFingerprint();
   [_coreLock unlock];
 
   [_romPathLock lock];
   _cachedRomPath = [path copy];
+  _cachedRomTitle = [NSString stringWithUTF8String:titleStr.c_str()] ?: @"";
+  _cachedRomGameCode = [NSString stringWithUTF8String:codeStr.c_str()] ?: @"";
+  _cachedRomFingerprint = fp;
   [_romPathLock unlock];
+  _enabledCheatCount.store(0u, std::memory_order_release);
+  _totalCheatCount.store(0u, std::memory_order_release);
 
   if (_audioRingBuffer) {
     _audioRingBuffer->requestClear();
   }
+  _loadedRealROM = YES;
+  _gameLoaded.store(true, std::memory_order_release);
+  [self startEmulationIfNeeded];
+}
+
+- (BOOL)isGameLoaded {
+  return _gameLoaded.load(std::memory_order_acquire) ? YES : NO;
+}
+
+- (NSString *)currentROMPath {
+  [_romPathLock lock];
+  NSString *out = _cachedRomPath;
+  [_romPathLock unlock];
+  return out;
+}
+
+- (NSString *)currentROMTitle {
+  [_romPathLock lock];
+  NSString *out = _cachedRomTitle;
+  [_romPathLock unlock];
+  return out;
+}
+
+- (NSString *)currentROMGameCode {
+  [_romPathLock lock];
+  NSString *out = _cachedRomGameCode;
+  [_romPathLock unlock];
+  return out;
+}
+
+- (uint32_t)currentROMFingerprint {
+  [_romPathLock lock];
+  uint32_t fp = _cachedRomFingerprint;
+  [_romPathLock unlock];
+  return fp;
+}
+
+- (void)setCheatsEnabled:(BOOL)enabled {
+  const bool en = (enabled == YES);
+  _cheatsEnabled.store(en, std::memory_order_release);
+  if (_gba != nullptr) {
+    [_coreLock lock];
+    _gba->getCheats().setEnabled(en);
+    _gba->getCheats().syncRomPatches(_gba->getBus());
+    [_coreLock unlock];
+  }
+}
+
+- (BOOL)cheatsEnabled {
+  return _cheatsEnabled.load(std::memory_order_acquire) ? YES : NO;
+}
+
+- (NSUInteger)enabledCheatCount {
+  return static_cast<NSUInteger>(
+      _enabledCheatCount.load(std::memory_order_acquire));
+}
+
+- (NSUInteger)totalCheatCount {
+  return static_cast<NSUInteger>(
+      _totalCheatCount.load(std::memory_order_acquire));
+}
+
+- (void)applyCheatEntries:(NSArray<CheatEntryModel *> *)entries
+                  enabled:(BOOL)enabled {
+  std::vector<Core::CheatEntry> vec;
+  vec.reserve(entries.count);
+  uint32_t enCnt = 0u;
+  for (CheatEntryModel *m in entries) {
+    Core::CheatEntry ce;
+    ce.name = m.name.length > 0 ? [m.name UTF8String] : "";
+    ce.code = m.code.length > 0 ? [m.code UTF8String] : "";
+    ce.format = static_cast<Core::CheatFormat>(m.format);
+    ce.enabled = (m.enabled == YES);
+    if (ce.enabled)
+      ++enCnt;
+    vec.push_back(std::move(ce));
+  }
+
+  const bool en = (enabled == YES);
+  _cheatsEnabled.store(en, std::memory_order_release);
+  _enabledCheatCount.store(enCnt, std::memory_order_release);
+  _totalCheatCount.store(static_cast<uint32_t>(vec.size()),
+                         std::memory_order_release);
+
+  if (_gba != nullptr) {
+    [_coreLock lock];
+    _gba->getCheats().setEnabled(en);
+    _gba->getCheats().setEntries(vec);
+    _gba->getCheats().syncRomPatches(_gba->getBus());
+    [_coreLock unlock];
+  }
+}
+
+- (NSString *)findValidBiosFileInDirectory:(NSString *)dirPath {
+  if (dirPath.length == 0)
+    return nil;
+  NSFileManager *fm = [NSFileManager defaultManager];
+  BOOL isDir = NO;
+  if (![fm fileExistsAtPath:dirPath isDirectory:&isDir] || !isDir) {
+    return nil;
+  }
+
+  for (NSString *preferredName in @[ @"gba_bios.bin", @"bios.bin" ]) {
+    NSString *cand = [dirPath stringByAppendingPathComponent:preferredName];
+    NSDictionary *attrs = [fm attributesOfItemAtPath:cand error:nil];
+    if (attrs && [attrs[NSFileSize] unsignedLongLongValue] == 16384ull) {
+      return cand;
+    }
+  }
+
+  // 若目录内文件名非标准，自动选择第一个 16KB 的 .bin 文件
+  NSArray<NSString *> *items = [[fm contentsOfDirectoryAtPath:dirPath error:nil]
+      sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+  for (NSString *name in items) {
+    if (![name.lowercaseString hasSuffix:@".bin"])
+      continue;
+    NSString *cand = [dirPath stringByAppendingPathComponent:name];
+    NSDictionary *attrs = [fm attributesOfItemAtPath:cand error:nil];
+    if (attrs && [attrs[NSFileSize] unsignedLongLongValue] == 16384ull) {
+      return cand;
+    }
+  }
+  return nil;
+}
+
+- (BOOL)loadBiosFromFile:(NSString *)filePath {
+  if (_gba == nullptr || filePath.length == 0)
+    return NO;
+  NSData *data = [NSData dataWithContentsOfFile:filePath];
+  if (!data || data.length != 16384) {
+    return NO;
+  }
+  std::vector<uint8_t> biosVec(data.length);
+  memcpy(biosVec.data(), data.bytes, data.length);
+  [_coreLock lock];
+  _gba->loadBIOS(biosVec);
+  [_coreLock unlock];
+  _biosLoaded = YES;
+  _loadedBiosPath = [filePath copy];
+  NSLog(@"Loaded BIOS from: %@ (%lu bytes)", filePath,
+        (unsigned long)data.length);
+  return YES;
+}
+
+- (void)restoreOrProbeBiosWithBiosDir:(NSString *)biosDir
+                               romDir:(NSString *)romDir {
+  NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+  NSString *savedFile = [defaults stringForKey:kSavedBiosFileKey];
+  if (savedFile.length > 0 && [self loadBiosFromFile:savedFile]) {
+    return;
+  }
+  NSString *savedDir = [defaults stringForKey:kSavedBiosDirKey];
+  if (savedDir.length > 0) {
+    NSString *found = [self findValidBiosFileInDirectory:savedDir];
+    if (found && [self loadBiosFromFile:found]) {
+      [defaults setObject:found forKey:kSavedBiosFileKey];
+      [defaults synchronize];
+      return;
+    }
+  }
+
+  for (NSString *dir in @[ biosDir ?: @"", romDir ?: @"" ]) {
+    if (dir.length == 0)
+      continue;
+    NSString *found = [self findValidBiosFileInDirectory:dir];
+    if (found && [self loadBiosFromFile:found]) {
+      return;
+    }
+  }
+}
+
+- (BOOL)selectBiosDirectory:(NSString *)dirPath
+                 errorMessage:(NSString **)errorMsg {
+  NSString *foundFile = [self findValidBiosFileInDirectory:dirPath];
+  if (!foundFile) {
+    if (errorMsg) {
+      *errorMsg = @"所选目录中未找到有效的 16KB GBA BIOS (.bin) 文件";
+    }
+    return NO;
+  }
+  if (![self loadBiosFromFile:foundFile]) {
+    if (errorMsg) {
+      *errorMsg = @"读取 BIOS 文件失败";
+    }
+    return NO;
+  }
+
+  NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+  [defaults setObject:dirPath forKey:kSavedBiosDirKey];
+  [defaults setObject:foundFile forKey:kSavedBiosFileKey];
+  [defaults synchronize];
+  return YES;
+}
+
+- (BOOL)hasLoadedBIOS {
+  return _biosLoaded;
+}
+
+- (NSString *)loadedBiosPath {
+  return _loadedBiosPath;
+}
+
+- (NSString *)savedBiosDirectory {
+  return [[NSUserDefaults standardUserDefaults] stringForKey:kSavedBiosDirKey];
 }
 
 - (void)saveSave {
-  if (_gba == nullptr)
+  if (_gba == nullptr || !_loadedRealROM)
     return;
   [_coreLock lock];
   _gba->saveSave();
@@ -567,6 +828,11 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
 }
 
 - (BOOL)saveStateToPath:(NSString *)path errorMessage:(NSString **)errorMsg {
+  if (!_gameLoaded.load(std::memory_order_acquire)) {
+    if (errorMsg)
+      *errorMsg = @"请先加载游戏 ROM";
+    return NO;
+  }
   if (_gba == nullptr || path.length == 0) {
     if (errorMsg)
       *errorMsg = @"模拟器尚未就绪或路径无效";
@@ -583,9 +849,9 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
 }
 
 - (BOOL)loadStateFromPath:(NSString *)path errorMessage:(NSString **)errorMsg {
-  if (_gba == nullptr || path.length == 0) {
+  if (!_gameLoaded.load(std::memory_order_acquire)) {
     if (errorMsg)
-      *errorMsg = @"模拟器尚未就绪或路径无效";
+      *errorMsg = @"请先加载游戏 ROM";
     return NO;
   }
   std::string err;
@@ -671,27 +937,47 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
 
 - (void)buildPipeline {
   NSError *error = nil;
-
-  // 使用当前可执行文件同目录下或源码目录下的 Shaders.metal
-  NSString *execPath = [[NSProcessInfo processInfo] arguments][0];
-  NSString *projectRoot = [[execPath stringByDeletingLastPathComponent]
-      stringByDeletingLastPathComponent];
-  NSString *srcDir =
-      [projectRoot stringByAppendingPathComponent:@"src/platform/shaders"];
-  NSString *shaderPath =
-      [srcDir stringByAppendingPathComponent:@"Shaders.metal"];
-
   NSFileManager *fm = [NSFileManager defaultManager];
-  if (![fm fileExistsAtPath:shaderPath]) {
+
+  // 1. 优先从 .app Bundle Resources 读取 Shaders.metal（独立复制至任意路径均可运行）
+  NSString *shaderPath =
+      [[NSBundle mainBundle] pathForResource:@"Shaders" ofType:@"metal"];
+
+  // 2. 其次沿可执行文件目录向上最多回溯 5 层寻找源码目录（兼容裸二进制与开发测试）
+  if (!shaderPath || ![fm fileExistsAtPath:shaderPath]) {
+    NSString *execPath = [[NSProcessInfo processInfo] arguments][0];
+    NSString *dir = [execPath stringByDeletingLastPathComponent];
+    for (int level = 0; level < 5; ++level) {
+      NSString *cand = [dir
+          stringByAppendingPathComponent:@"src/platform/shaders/Shaders.metal"];
+      if ([fm fileExistsAtPath:cand]) {
+        shaderPath = cand;
+        break;
+      }
+      NSString *parent = [dir stringByDeletingLastPathComponent];
+      if (!parent || [parent isEqualToString:dir])
+        break;
+      dir = parent;
+    }
+  }
+
+  // 3. 最后尝试当前工作目录
+  if (!shaderPath || ![fm fileExistsAtPath:shaderPath]) {
     NSString *cwd = [fm currentDirectoryPath];
     shaderPath = [cwd
         stringByAppendingPathComponent:@"src/platform/shaders/Shaders.metal"];
   }
 
-  NSString *shaderSource =
-      [NSString stringWithContentsOfFile:shaderPath
-                                encoding:NSUTF8StringEncoding
-                                   error:&error];
+  NSString *shaderSource = nil;
+  if (shaderPath && [fm fileExistsAtPath:shaderPath]) {
+    shaderSource = [NSString stringWithContentsOfFile:shaderPath
+                                             encoding:NSUTF8StringEncoding
+                                                error:&error];
+  }
+  if (!shaderSource) {
+    // 兜底使用编译期内嵌 Shaders.metal，确保裸二进制被移动到任意目录也能独立运行
+    shaderSource = [NSString stringWithUTF8String:kEmbeddedShadersMetal];
+  }
   if (!shaderSource) {
     NSLog(@"Could not load Shaders.metal from %@: %@", shaderPath, error);
     return;
@@ -874,6 +1160,8 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
   snap.mode = [self renderPipelineMode];
   snap.filterMode = [self upscaleFilterMode];
   snap.lcdColorEnabled = [self lcdColorCorrectionEnabled];
+  snap.cheatsEnabled = [self cheatsEnabled];
+  snap.activeCheatCount = _enabledCheatCount.load(std::memory_order_acquire);
 
   if (_logPerfEnabled &&
       std::chrono::duration<double>(now - _lastPerfLogTime).count() >= 0.95) {
@@ -1172,6 +1460,8 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
 }
 
 - (void)drawInMTKView:(MTKView *)view {
+  if (!_gameLoaded.load(std::memory_order_acquire))
+    return;
   if (!_displayTexture || !_upscaledTextures[0] || !_upscaledTextures[1] ||
       !_upscaledTextures[2] || !_computePipelineState || !_vramBuffers[0] ||
       !_vramBuffers[1] || !_vramBuffers[2])
@@ -1182,6 +1472,11 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
   NSUInteger upscaledSlotToPresent = 0;
   NSUInteger vramIndex = 0;
   [self->_displayLock lock];
+  if (!self->_newFrameReady &&
+      !_hasEverProducedFrame.load(std::memory_order_acquire)) {
+    [self->_displayLock unlock];
+    return; // 首帧尚未生成前暂不绘制，避免提前递增 inFlight 计数造成槽位泄漏
+  }
   if (self->_newFrameReady) {
     consumedNewFrame = true;
     useUpscaled = self->_readyFrameIsUpscaled;
@@ -1204,9 +1499,6 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
     }
   }
   [self->_displayLock unlock];
-
-  if (!consumedNewFrame && !_hasEverProducedFrame.load(std::memory_order_acquire))
-    return; // 首帧尚未生成前暂不绘制
 
   const bool needComputeThisFrame = (consumedNewFrame && !useUpscaled);
 
@@ -1419,6 +1711,41 @@ static void HandleOutputBuffer(void *inUserData, AudioQueueRef inAQ,
   } else {
     _keyState.fetch_or(mask, std::memory_order_release);
   }
+}
+
+// --- 窗口拖放 .gba / .bin ROM 支持 ---
+- (NSURL *)validDraggedROMURLFromInfo:(id<NSDraggingInfo>)sender {
+  NSPasteboard *pb = [sender draggingPasteboard];
+  NSArray<NSURL *> *urls = [pb
+      readObjectsForClasses:@[ [NSURL class] ]
+                    options:@{NSPasteboardURLReadingFileURLsOnlyKey : @YES}];
+  for (NSURL *url in urls) {
+    NSString *ext = url.pathExtension.lowercaseString;
+    if ([ext isEqualToString:@"gba"] || [ext isEqualToString:@"bin"]) {
+      return url;
+    }
+  }
+  return nil;
+}
+
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+  return [self validDraggedROMURLFromInfo:sender] ? NSDragOperationCopy
+                                                  : NSDragOperationNone;
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+  NSURL *url = [self validDraggedROMURLFromInfo:sender];
+  if (!url)
+    return NO;
+  NSData *data = [NSData dataWithContentsOfURL:url];
+  if (!data || data.length == 0)
+    return NO;
+  NSString *path = [url path];
+  [self loadROM:data fromPath:path];
+  if (self.onROMLoaded) {
+    self.onROMLoaded(path);
+  }
+  return YES;
 }
 
 @end

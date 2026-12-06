@@ -22,6 +22,8 @@ Bus::Bus() {
   oam.resize(1024);
   rom.assign(16 * 1024, 0); // 默认按最小 16KB 分配，加载 ROM 后按 2 的幂次动态伸缩
   romMask_ = 0x3FFFu;
+  rawRomSize_ = 0u;
+  romFingerprint_ = fnv1a32(rom.data(), std::min<size_t>(rom.size(), 256u));
   initFastPageTables();
 }
 
@@ -47,7 +49,11 @@ void Bus::loadROM(const std::vector<uint8_t> &data) {
   if (targetSize > 0) {
     std::memcpy(rom.data(), data.data(), targetSize);
   }
+  rawRomSize_ = targetSize;
   romMask_ = static_cast<uint32_t>(pow2Size - 1u);
+  // 加载时缓存原始 ROM 指纹，保证启用 ROM Patch 金手指后仍可正常校对存档指纹
+  const size_t checkLen = std::min<size_t>(rom.size(), 256u);
+  romFingerprint_ = fnv1a32(rom.data(), checkLen);
   initFastPageTables();
   if (cpu) {
     cpu->invalidateCodeCache();
@@ -431,8 +437,80 @@ void Bus::requestInterrupt(uint16_t flag) {
   store16LE(&io_regs[0x202u], currentIF | flag);
 }
 
+std::string Bus::getROMTitle() const {
+  if (rom.size() < 0xACu || rawRomSize_ < 0xACu)
+    return {};
+  std::string out;
+  out.reserve(12);
+  for (size_t i = 0xA0u; i < 0xACu; ++i) {
+    unsigned char ch = rom[i];
+    if (ch == 0)
+      break;
+    if (ch >= 0x20u && ch <= 0x7Eu) {
+      out.push_back(static_cast<char>(ch));
+    }
+  }
+  while (!out.empty() && out.back() == ' ') {
+    out.pop_back();
+  }
+  return out;
+}
+
+std::string Bus::getROMGameCode() const {
+  if (rom.size() < 0xB0u || rawRomSize_ < 0xB0u)
+    return {};
+  std::string out;
+  out.reserve(4);
+  for (size_t i = 0xACu; i < 0xB0u; ++i) {
+    unsigned char ch = rom[i];
+    if (ch == 0)
+      break;
+    if (ch >= 0x20u && ch <= 0x7Eu) {
+      out.push_back(static_cast<char>(ch));
+    }
+  }
+  while (!out.empty() && out.back() == ' ') {
+    out.pop_back();
+  }
+  return out;
+}
+
+bool Bus::patchROM16(uint32_t addr, uint16_t value, uint16_t *outOriginal) {
+  const uint32_t page = addr >> 24;
+  if (page < 0x08u || page > 0x0Du)
+    return false;
+  const uint32_t off = (addr & romMask_) & ~1u;
+  if (static_cast<size_t>(off) + 1u >= rom.size())
+    return false;
+  if (outOriginal) {
+    *outOriginal = load16LE(&rom[off]);
+  }
+  store16LE(&rom[off], value);
+  if (cpu) {
+    cpu->invalidateCodeCache();
+  }
+  return true;
+}
+
+bool Bus::restoreROM16(uint32_t addr, uint16_t originalValue) {
+  const uint32_t page = addr >> 24;
+  if (page < 0x08u || page > 0x0Du)
+    return false;
+  const uint32_t off = (addr & romMask_) & ~1u;
+  if (static_cast<size_t>(off) + 1u >= rom.size())
+    return false;
+  store16LE(&rom[off], originalValue);
+  if (cpu) {
+    cpu->invalidateCodeCache();
+  }
+  return true;
+}
+
 uint32_t Bus::computeROMFingerprint() const {
-  // 对 ROM 前 256 字节（含入口与卡带头标题/游戏 ID/校验）计算 32 位指纹
+  if (romFingerprint_ != 0u) {
+    return romFingerprint_;
+  }
+  // 兜底对 ROM 前 256 字节（含入口与卡带头标题/游戏 ID/校验）计算 32 位指纹
   const size_t checkLen = std::min<size_t>(rom.size(), 256u);
   return fnv1a32(rom.data(), checkLen);
 }

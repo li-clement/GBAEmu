@@ -3,6 +3,7 @@
 #include "SaveState.h"
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace Core {
@@ -277,10 +278,17 @@ public:
   // 存档后端
   void setBackup(Backup *b);
 
-  // ROM 数据访问（供存档类型检测使用）
+  // ROM 数据访问（供存档类型检测与金手指匹配使用）
   const uint8_t *getROMData() const { return rom.data(); }
   size_t getROMSize() const { return rom.size(); }
   uint32_t getROMMask() const { return romMask_; }
+  std::string getROMTitle() const;
+  std::string getROMGameCode() const;
+
+  // 受控 ROM 16-bit 补丁写入与还原（专供金手指 ROM Patch 使用，不改变 ROM 指纹）
+  bool patchROM16(uint32_t addr, uint16_t value,
+                  uint16_t *outOriginal = nullptr);
+  bool restoreROM16(uint32_t addr, uint16_t originalValue);
 
   // 计算 ROM 指纹（用于防止跨游戏误读即时存档）
   uint32_t computeROMFingerprint() const;
@@ -314,6 +322,8 @@ private:
   std::vector<uint8_t> oam;         // 1KB OAM
   std::vector<uint8_t> rom;         // Cartridge ROM (按 2 的幂次动态镜像)
   uint32_t romMask_ = 0x3FFFu;
+  uint32_t romFingerprint_ = 0u;
+  size_t rawRomSize_ = 0u;
 
   bool hasEEPROM_ = false;
   bool paletteDirty_ = true;

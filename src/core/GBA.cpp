@@ -74,6 +74,7 @@ void GBA::reset() {
     if (hasBIOS)
       cpu->setEntryPoint(0x00000000u);
   }
+  cheats_.syncRomPatches(*bus);
 }
 
 void GBA::step() {
@@ -144,8 +145,12 @@ void GBA::stepFrame(uint32_t *buffer, size_t stride) {
 
     bus->writeIO16Direct(0x004, dispstat);
 
-    // 进入 VBlank（第 160 行行首）时触发 VBlank IRQ 与 VBlank DMA
+    // 进入 VBlank（第 160 行行首）时应用激活的 RAM 金手指，并触发 VBlank IRQ 与 VBlank DMA
     if (line == VISIBLE_LINES) {
+      if (cheats_.hasActiveRamCheats()) [[unlikely]] {
+        cheats_.applyFrame(*bus);
+      }
+
       if (dispstat & 0x8) {
         requestInterrupt(0x1); // VBlank IRQ
       }
@@ -365,6 +370,7 @@ void GBA::loadBIOS(const std::vector<uint8_t> &data) {
 }
 
 void GBA::loadROM(const std::vector<uint8_t> &data) {
+  cheats_.onRomUnloaded();
   if (data.empty()) {
     std::vector<uint8_t> bios(16 * 1024);
     uint32_t *p = reinterpret_cast<uint32_t *>(bios.data());

@@ -3,6 +3,7 @@
 #include "../core/Backup.h"
 #include "../core/Bus.h"
 #include "../core/CPU.h"
+#include "../core/CheatEngine.h"
 #include "../core/GBA.h"
 #include "../core/IORegisters.h"
 #include "../core/PPU.h"
@@ -2162,6 +2163,406 @@ void testAMXDirect4WayGemmAccuracy() {
   std::cout << "AMXDirect 4-Way Unrolled GEMM Accuracy Passed!" << std::endl;
 }
 
+void testCheatCodeBreakerAndChtSerialization() {
+  std::cout << "Testing CheatEngine CodeBreaker, CBACrypt & .cht Round-Trip..."
+            << std::endl;
+
+  // 1. 语法校验与格式推断
+  auto badRes = CheatEngine::validateAndAnalyze("03001D04+000000\x3F\x3F");
+  expect(!badRes.ok && !badRes.errorMessage.empty(),
+         "含问号占位符的金手指应校验失败并返回错误原因");
+
+  auto compactRes = CheatEngine::validateAndAnalyze("8202BCF8C350");
+  expect(compactRes.ok &&
+             compactRes.detectedFormat == CheatFormat::CodeBreaker,
+         "无分隔 12 位十六进制应自动识别为 CodeBreaker");
+
+  // 2. CodeBreaker 8/16-bit、位运算、加法、Slide(字节步长)、Super(3半字/行)与条件跳转
+  Bus bus;
+  CheatEngine engine;
+  bus.write16(0x02000104u, 0x00F0u);
+  bus.write16(0x02000400u, 0x0001u); // 条件寄存器: == 1
+  bus.write16(0x02000420u, static_cast<uint16_t>(-2)); // 有符号负数 -2
+
+  std::vector<CheatEntry> entries = {
+      {"CB8", "32000100+005A", CheatFormat::CodeBreaker, true},
+      {"CB16", "82000102+1234", CheatFormat::CodeBreaker, true},
+      {"CBOr", "22000104+000F", CheatFormat::CodeBreaker, true},
+      {"CBAnd", "62000104+0FF0", CheatFormat::CodeBreaker, true},
+      {"CBAdd", "E2000104+0012", CheatFormat::CodeBreaker, true},
+      {"CBCompact", "8202BCF8C350", CheatFormat::Auto, true},
+      {"CBSlide", "42000200+6363+00010004+0048", CheatFormat::CodeBreaker, true},
+      {"CBSuper", "52000300+0004+11223344+5566+77880000+0000",
+       CheatFormat::CodeBreaker, true},
+      // 条件为假时必须完整跳过紧跟的多行 4 Slide（不得把参数行误当指令执行）
+      {"CBCondSkipSlide",
+       "72000400+0002+42000410+AAAA+00010003+0002", CheatFormat::CodeBreaker,
+       true},
+      // 有符号 > (-2 与 1) 与按位 & 测试
+      {"CBSignedGt", "C2000420+0001+82000430+0077", CheatFormat::CodeBreaker,
+       true},
+      {"CBBitAnd", "F2000400+0001+82000432+0088", CheatFormat::CodeBreaker,
+       true},
+      // D0000020 按键触发测试（A键 = bit0）
+      {"CBKeyA", "D0000020+0001+82000440+0099", CheatFormat::CodeBreaker, true},
+  };
+  engine.setEnabled(true);
+  engine.setEntries(entries);
+
+  bus.setKeyInput(0x03FFu); // 全部抬起
+  engine.applyFrame(bus);
+
+  expect(bus.read8(0x02000100u) == 0x5Au, "CB Type 3 应写入 8-bit 数值");
+  expect(bus.read16(0x02000102u) == 0x1234u, "CB Type 8 应写入 16-bit 数值");
+  expect(bus.read16(0x02000104u) == 0x0102u,
+         "CB Type 2(OR)/6(AND)/E(ADD) 组合运算结果应为 0x0102");
+  expect(bus.read16(0x0202BCF8u) == 0xC350u,
+         "12 位连写 CB 代码应写入 0x0202BCF8 = 0xC350");
+
+  expect(bus.read16(0x02000200u) == 0x6363u &&
+             bus.read16(0x02000248u) == 0x6364u &&
+             bus.read16(0x02000290u) == 0x6365u &&
+             bus.read16(0x020002D8u) == 0x6366u,
+         "CB Type 4 Slide 应按字节步长 0x48 写入递增值");
+
+  expect(bus.read32(0x02000300u) == 0x44332211u &&
+             bus.read32(0x02000304u) == 0x88776655u,
+         "CB Type 5 Super 应按大端字节序逐字节填入连续内存");
+
+  expect(bus.read16(0x02000410u) == 0u && bus.read16(0x02000412u) == 0u,
+         "CB Type 7 条件为假时必须跳过紧随的整条多行 Slide 指令");
+  expect(bus.read16(0x02000430u) == 0x0077u,
+         "CB Type C 有符号比较 (-2 < 1) 应为真并写入 0x0077");
+  expect(bus.read16(0x02000432u) == 0x0088u,
+         "CB Type F 按位与比较应为真并写入 0x0088");
+  expect(bus.read16(0x02000440u) == 0u,
+         "CB D0000020 未按下 A 键时不得写入 0x02000440");
+
+  bus.setKeyInput(0x03FEu); // 按下 A 键 (bit0=0)
+  engine.applyFrame(bus);
+  expect(bus.read16(0x02000440u) == 0x0099u,
+         "CB D0000020 按下 A 键后应触发写入 0x0099");
+
+  // 3. CBACrypt (9 种子) 加解密端到端自洽校验
+  auto cbEncRand = [](uint32_t &rng) -> uint32_t {
+    uint32_t r1 = rng * 0x41C64E6Du + 0x3039u;
+    uint32_t r2 = r1 * 0x41C64E6Du + 0x3039u;
+    uint32_t r3 = r2 * 0x41C64E6Du + 0x3039u;
+    rng = r3;
+    return ((r1 << 14) & 0xC0000000u) | ((r2 >> 1) & 0x3FFF8000u) |
+           ((r3 >> 16) & 0x00007FFFu);
+  };
+  auto cbEncRor = [](uint32_t v, int b) { return (v >> b) | (v << (32 - b)); };
+  auto cbEncSwap = [&](uint32_t &rng, size_t n) -> size_t {
+    uint32_t roll = cbEncRand(rng);
+    uint32_t count = static_cast<uint32_t>(n);
+    if (roll == count)
+      roll = 0;
+    if (roll < count)
+      return roll;
+    uint32_t bit = 1;
+    while (count < 0x10000000u && count < roll) {
+      count <<= 4;
+      bit <<= 4;
+    }
+    while (count < 0x80000000u && count < roll) {
+      count <<= 1;
+      bit <<= 1;
+    }
+    uint32_t mask = 0;
+    while (true) {
+      mask = 0;
+      if (roll >= count)
+        roll -= count;
+      if (roll >= (count >> 1)) {
+        roll -= (count >> 1);
+        mask |= cbEncRor(bit, 1);
+      }
+      if (roll >= (count >> 2)) {
+        roll -= (count >> 2);
+        mask |= cbEncRor(bit, 2);
+      }
+      if (roll >= (count >> 3)) {
+        roll -= (count >> 3);
+        mask |= cbEncRor(bit, 3);
+      }
+      if (roll == 0 || (bit >> 4) == 0)
+        break;
+      bit >>= 4;
+      count >>= 4;
+    }
+    mask &= 0xE0000000u;
+    if (mask != 0 && (bit & 7u) != 0) {
+      if (mask & cbEncRor(bit, 3))
+        roll += count >> 3;
+      if (mask & cbEncRor(bit, 2))
+        roll += count >> 2;
+      if (mask & cbEncRor(bit, 1))
+        roll += count >> 1;
+    }
+    return std::min<size_t>(roll, n - 1u);
+  };
+  // 用种子 91234567 1234 加密明文 82000500 CAFE
+  uint32_t mOp1 = 0x91234567u;
+  uint16_t mOp2 = 0x1234u;
+  uint32_t rng = (mOp2 & 0xFFu) ^ 0x1111u;
+  uint8_t tbl[48];
+  for (int i = 0; i < 48; ++i)
+    tbl[i] = static_cast<uint8_t>(i);
+  for (int i = 0; i < 0x50; ++i) {
+    size_t x = cbEncSwap(rng, 48);
+    size_t y = cbEncSwap(rng, 48);
+    std::swap(tbl[x], tbl[y]);
+  }
+  rng = 0x4EFAD1C3u;
+  for (uint32_t i = 0; i < ((mOp1 >> 24) & 0xFu); ++i)
+    rng = cbEncRand(rng);
+  uint32_t s2 = cbEncRand(rng), s3 = cbEncRand(rng);
+  rng = (mOp2 >> 8) ^ 0xF254u;
+  for (uint32_t i = 0; i < (mOp2 >> 8); ++i)
+    rng = cbEncRand(rng);
+  uint32_t s0 = cbEncRand(rng), s1 = cbEncRand(rng);
+
+  uint32_t pOp1 = 0x82000500u ^ s2;
+  uint16_t pOp2 = static_cast<uint16_t>(0xCAFEu ^ (s3 & 0xFFFFu));
+  uint8_t buf[6] = {static_cast<uint8_t>(pOp1 >> 24),
+                    static_cast<uint8_t>(pOp1 >> 16),
+                    static_cast<uint8_t>(pOp1 >> 8),
+                    static_cast<uint8_t>(pOp1),
+                    static_cast<uint8_t>(pOp2 >> 8),
+                    static_cast<uint8_t>(pOp2)};
+  // 逆向实施 XOR 混淆层与比特置换层
+  buf[0] ^= static_cast<uint8_t>(mOp1);
+  for (int i = 1; i <= 5; ++i)
+    buf[i] ^= static_cast<uint8_t>(mOp1 ^ buf[i - 1]);
+  buf[5] ^= static_cast<uint8_t>(mOp1 >> 8);
+  for (int i = 4; i >= 0; --i)
+    buf[i] ^= static_cast<uint8_t>((mOp1 >> 8) ^ buf[i + 1]);
+  pOp1 = ((static_cast<uint32_t>(buf[0]) << 24) |
+          (static_cast<uint32_t>(buf[1]) << 16) |
+          (static_cast<uint32_t>(buf[2]) << 8) | buf[3]) ^
+         s0;
+  pOp2 = static_cast<uint16_t>(((static_cast<uint16_t>(buf[4]) << 8) | buf[5]) ^
+                               (s1 & 0xFFFFu));
+  uint8_t ebuf[6] = {static_cast<uint8_t>(pOp1 >> 24),
+                     static_cast<uint8_t>(pOp1 >> 16),
+                     static_cast<uint8_t>(pOp1 >> 8),
+                     static_cast<uint8_t>(pOp1),
+                     static_cast<uint8_t>(pOp2 >> 8),
+                     static_cast<uint8_t>(pOp2)};
+  for (int i = 0; i < 48; ++i) {
+    const size_t ox = static_cast<size_t>(i) >> 3;
+    const size_t oy = static_cast<size_t>(tbl[i]) >> 3;
+    const int bx = i & 7;
+    const int by = tbl[i] & 7;
+    const uint8_t x = (ebuf[ox] >> bx) & 1u;
+    const uint8_t y = (ebuf[oy] >> by) & 1u;
+    ebuf[ox] = static_cast<uint8_t>((ebuf[ox] & ~(1u << bx)) | (y << bx));
+    ebuf[oy] = static_cast<uint8_t>((ebuf[oy] & ~(1u << by)) | (x << by));
+  }
+  pOp1 = (static_cast<uint32_t>(ebuf[0]) << 24) |
+         (static_cast<uint32_t>(ebuf[1]) << 16) |
+         (static_cast<uint32_t>(ebuf[2]) << 8) | ebuf[3];
+  pOp2 = static_cast<uint16_t>((static_cast<uint16_t>(ebuf[4]) << 8) | ebuf[5]);
+  char cbEncBuf[64];
+  std::snprintf(cbEncBuf, sizeof(cbEncBuf), "%08X %04X+%08X %04X", mOp1, mOp2,
+                pOp1, pOp2);
+  engine.setEntries({{"CBEnc", cbEncBuf, CheatFormat::CodeBreaker, true}});
+  engine.applyFrame(bus);
+  expect(bus.read16(0x02000500u) == 0xCAFEu,
+         "CBACrypt (9 种子) 解密后应精确写入 0x02000500 = 0xCAFE");
+
+  // 4. .cht 文件解析与序列化双向往返
+  const std::string chtSample =
+      "cheats = 2\n\n"
+      "cheat0_desc = \"Infinite \\\"HP\\\"\"\n"
+      "cheat0_code = \"8201327A+270F\"\n"
+      "cheat0_enable = true\n\n"
+      "cheat1_desc = \"Max Money\"\n"
+      "cheat1_code = \"02000250:05F5E0FF\"\n"
+      "cheat1_enable = false\n";
+  auto parsed = CheatEngine::parseChtText(chtSample);
+  expect(parsed.size() == 2u && parsed[0].enabled && !parsed[1].enabled &&
+             parsed[0].format == CheatFormat::CodeBreaker &&
+             parsed[1].format == CheatFormat::Raw,
+         "parseChtText 应准确解析数量、启用状态及格式");
+  auto serialized = CheatEngine::serializeChtText(parsed);
+  auto reparsed = CheatEngine::parseChtText(serialized);
+  expect(reparsed.size() == 2u && reparsed[0].code == parsed[0].code &&
+             reparsed[1].code == parsed[1].code &&
+             reparsed[0].enabled == parsed[0].enabled,
+         "serializeChtText -> parseChtText 往返应完全一致");
+
+  std::cout << "CheatEngine CodeBreaker, CBACrypt & .cht Round-Trip Passed!"
+            << std::endl;
+}
+
+void testCheatARv3GameSharkAndRomPatch() {
+  std::cout << "Testing CheatEngine ARv3 TEA, GameShark v1 & Reversible ROM "
+               "Patch..."
+            << std::endl;
+
+  GBA gba;
+  std::vector<uint8_t> rom(512u * 1024u, 0);
+  // 写入最小合法 ROM 入口与 0x0804C078 处的原始半字 0x1234
+  rom[0] = 0xFE;
+  rom[1] = 0xFF;
+  rom[2] = 0xFF;
+  rom[3] = 0xEA; // B .
+  std::memcpy(&rom[0xA0], "POKEMON FIRE", 12);
+  std::memcpy(&rom[0xAC], "BPRE", 4);
+  rom[0x4C078u] = 0x34u;
+  rom[0x4C079u] = 0x12u;
+
+  gba.loadROM(rom);
+  gba.reset();
+  Bus &bus = gba.getBus();
+  const uint32_t origFp = bus.computeROMFingerprint();
+  expect(bus.read16(0x0804C078u) == 0x1234u, "ROM 初始半字应为 0x1234");
+
+  // 1. 真实 ARv3 TEA 加密 ROM Patch + SaveState 稳定性测试
+  auto arRes = CheatEngine::validateAndAnalyze(
+      "24C35E88+037C3033+78DA95DF+44018CB4", CheatFormat::Auto);
+  expect(arRes.ok && arRes.detectedFormat == CheatFormat::ActionReplayV3,
+         "应自动识别为 ActionReplayV3 并成功解密 ROM Patch");
+
+  auto &cheats = gba.getCheats();
+  cheats.setEnabled(true);
+  cheats.setEntries(
+      {{"FireRed AntiDMA", "24C35E88+037C3033+78DA95DF+44018CB4",
+        CheatFormat::Auto, true}});
+  cheats.syncRomPatches(bus);
+  expect(bus.read16(0x0804C078u) == 0x2100u,
+         "启用 ARv3 ROM Patch 后 0x0804C078 应变为 0x2100");
+  expect(bus.computeROMFingerprint() == origFp,
+         "启用 ROM Patch 后 computeROMFingerprint() 必须保持不变");
+
+  std::vector<uint8_t> stateBytes;
+  std::string errMsg;
+  expect(gba.saveStateToBytes(stateBytes) &&
+             gba.loadStateFromBytes(stateBytes, &errMsg),
+         "开启 ROM Patch 期间即时存读档应通过指纹校验");
+
+  cheats.setEntries(
+      {{"FireRed AntiDMA", "24C35E88+037C3033+78DA95DF+44018CB4",
+        CheatFormat::Auto, false}});
+  cheats.syncRomPatches(bus);
+  expect(bus.read16(0x0804C078u) == 0x1234u,
+         "禁用 ROM Patch 后 0x0804C078 必须精确还原为原始 0x1234");
+
+  // 2. 真实 GameShark v1 TEA 加密样例: 8212A4CD+CA2569BD -> [0x0202DE90] = 0x09010902
+  auto gsRes =
+      CheatEngine::validateAndAnalyze("8212A4CD+CA2569BD", CheatFormat::Auto);
+  expect(gsRes.ok && gsRes.detectedFormat == CheatFormat::GameSharkV1,
+         "应自动识别为 GameSharkV1 TEA 密文");
+  cheats.setEntries(
+      {{"BoF GSv1", "8212A4CD+CA2569BD", CheatFormat::Auto, true}});
+  cheats.applyFrame(bus);
+  expect(bus.read32(0x0202DE90u) == 0x09010902u,
+         "GameShark v1 解密后应写入 0x0202DE90 = 0x09010902");
+
+  // 3. ARv3 间接写(42)、范围写(00)、IF...ELSE...ENDIF 条件块
+  bus.write32(0x02000500u, 0x02000600u);
+  bus.write8(0x02000800u, 1u);
+  cheats.setEntries({
+      {"PAR3 Indirect+Range+Block",
+       "42200500 00031122 "
+       "00200700 000003AA "
+       "88200800 00000001 "
+       "02200810 0000BBBB "
+       "00000000 60000000 "
+       "02200810 0000CCCC "
+       "00000000 40000000",
+       CheatFormat::ActionReplayV3, true},
+  });
+  cheats.applyFrame(bus);
+  expect(bus.read16(0x02000606u) == 0x1122u,
+         "ARv3 间接写 (42) 应向 [0x02000500]+6 写入 0x1122");
+  expect(bus.read8(0x02000700u) == 0xAAu && bus.read8(0x02000703u) == 0xAAu,
+         "ARv3 范围写 (00) 应填充 4 字节 0xAA");
+  expect(bus.read16(0x02000810u) == 0xBBBBu,
+         "ARv3 条件块为真时应执行 IF 分支写入 0xBBBB");
+
+  bus.write8(0x02000800u, 0u);
+  cheats.applyFrame(bus);
+  expect(bus.read16(0x02000810u) == 0xCCCCu,
+         "ARv3 条件块为假时应跳过 IF 并执行 ELSE 分支写入 0xCCCC");
+
+  std::cout
+      << "CheatEngine ARv3 TEA, GameShark v1 & Reversible ROM Patch Passed!"
+      << std::endl;
+}
+
+void testCheatGBAIntegrationAndGameMatcher() {
+  std::cout << "Testing GBA stepFrame Cheat Integration & Game Matcher..."
+            << std::endl;
+
+  GBA gba;
+  std::vector<uint8_t> rom(64u * 1024u, 0);
+  rom[0] = 0xFE;
+  rom[1] = 0xFF;
+  rom[2] = 0xFF;
+  rom[3] = 0xEA; // B .
+  gba.loadROM(rom);
+  gba.reset();
+
+  gba.getCheats().setEnabled(true);
+  gba.getCheats().setEntries({
+      {"RawWrite", "02000100:BEEF", CheatFormat::Raw, true},
+      {"CBWrite", "82000104+CAFE", CheatFormat::CodeBreaker, true},
+  });
+  gba.stepFrame(nullptr, 0);
+  expect(gba.getBus().read16(0x02000100u) == 0xBEEFu &&
+             gba.getBus().read16(0x02000104u) == 0xCAFEu,
+         "GBA::stepFrame 在金手指启用时应每帧写入 RAM");
+
+  gba.getCheats().setEnabled(false);
+  gba.getBus().write16(0x02000100u, 0u);
+  gba.getBus().write16(0x02000104u, 0u);
+  gba.stepFrame(nullptr, 0);
+  expect(gba.getBus().read16(0x02000100u) == 0u &&
+             gba.getBus().read16(0x02000104u) == 0u,
+         "关闭全局金手指开关后 stepFrame 不得继续覆写 RAM");
+
+  // 验证内置金手指库真实游戏名精准匹配（含易混淆系列续作）
+  const std::vector<std::string> libFiles = {
+      "Castlevania - Aria of Sorrow (USA, Europe) (Code Breaker).cht",
+      "Castlevania - Circle of the Moon (USA) (Code Breaker).cht",
+      "Fire Emblem (USA, Australia).cht",
+      "Fire Emblem - The Sacred Stones (USA, Australia) (CodeBreaker).cht",
+      "Golden Sun (USA, Europe).cht",
+      "Golden Sun - The Lost Age (USA, Europe).cht",
+      "Advance Wars (USA, Europe) (Code Breaker).cht",
+  };
+  auto bestMatch = [&](const std::string &romFile, const std::string &hdr) {
+    std::string best;
+    int bestScore = -1;
+    for (const auto &f : libFiles) {
+      int sc = CheatEngine::scoreGameMatch(romFile, hdr, f);
+      if (sc > bestScore) {
+        bestScore = sc;
+        best = f;
+      }
+    }
+    return best;
+  };
+
+  expect(bestMatch("Castlevania - Aria of Sorrow (USA).gba", "CASTLEVANIA2") ==
+             "Castlevania - Aria of Sorrow (USA, Europe) (Code Breaker).cht",
+         "应精准匹配 Castlevania - Aria of Sorrow");
+  expect(bestMatch("Fire Emblem - The Sacred Stones (USA, Australia).gba",
+                   "FIREEMBLEM2E") ==
+             "Fire Emblem - The Sacred Stones (USA, Australia) "
+             "(CodeBreaker).cht",
+         "应精准匹配 Fire Emblem - The Sacred Stones");
+  expect(bestMatch("Golden Sun (USA, Europe).gba", "Golden_Sun_A") ==
+             "Golden Sun (USA, Europe).cht",
+         "应精准匹配 Golden Sun 原作而非续作 The Lost Age");
+
+  std::cout << "GBA stepFrame Cheat Integration & Game Matcher Passed!"
+            << std::endl;
+}
+
 int main() {
   testARMDataProcessing();
   testThumbDataProcessing();
@@ -2191,6 +2592,9 @@ int main() {
   testAPUSweepDualBankAndDcBlocker();
   testRingBufferLockFreePowerOf2();
   testAMXDirect4WayGemmAccuracy();
+  testCheatCodeBreakerAndChtSerialization();
+  testCheatARv3GameSharkAndRomPatch();
+  testCheatGBAIntegrationAndGameMatcher();
   if (failures != 0) {
     std::cerr << failures << " test assertion(s) failed" << std::endl;
     return 1;

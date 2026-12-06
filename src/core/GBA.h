@@ -4,6 +4,7 @@
 #include "Backup.h"
 #include "Bus.h"
 #include "CPU.h"
+#include "CheatEngine.h"
 #include "PPU.h"
 #include "SaveState.h"
 #include <memory>
@@ -52,11 +53,13 @@ public:
                          std::string *errorOut = nullptr);
   std::string deriveStatePath(int slot) const; // 根据 ROM 路径推导槽位 1..5 存档路径
 
-  // Debugging
+  // Debugging & Cheats
   const CPU &getCPU() const { return *cpu; }
   Bus &getBus() { return *bus; }
   PPU &getPPU() { return *ppu; }
   APU &getAPU() { return *apu; }
+  CheatEngine &getCheats() { return cheats_; }
+  const CheatEngine &getCheats() const { return cheats_; }
 
 private:
   std::shared_ptr<Bus> bus;
@@ -64,6 +67,7 @@ private:
   std::unique_ptr<PPU> ppu;
   std::unique_ptr<APU> apu;
   std::unique_ptr<Backup> backup;
+  CheatEngine cheats_;
 
   std::string romPath_; // ROM 文件路径（用于推导 .sav 路径）
 

@@ -3,8 +3,8 @@ CXX ?= clang++
 CXXFLAGS ?= -std=c++20 -O3 -flto=thin -mcpu=native -DACCELERATE_NEW_LAPACK -Wall -Wextra
 CORE_CXXFLAGS := $(CXXFLAGS) -Isrc -Isrc/core
 CORE_LDFLAGS := -framework Accelerate
-OBJCXXFLAGS ?= $(CXXFLAGS) -fobjc-arc -Isrc -Isrc/core -Isrc/platform
-PLATFORM_LDFLAGS ?= -framework Cocoa -framework Metal -framework MetalKit -framework AudioToolbox -framework Accelerate
+OBJCXXFLAGS ?= $(CXXFLAGS) -fobjc-arc -Isrc -Isrc/core -Isrc/platform -I$(BUILD_DIR)/generated
+PLATFORM_LDFLAGS ?= -framework Cocoa -framework Metal -framework MetalKit -framework AudioToolbox -framework Accelerate -framework UniformTypeIdentifiers -lz
 LDFLAGS ?= -arch arm64 -flto=thin
 
 SRC_DIR := src
@@ -19,10 +19,30 @@ BENCH_OBJ := $(BUILD_DIR)/test/BenchCore.o
 BENCH_ACCEL_OBJ := $(BUILD_DIR)/test/BenchAccel.o
 BENCH_REPORT_OBJ := $(BUILD_DIR)/test/BenchReport.o
 TARGET := $(BIN_DIR)/GBAEmu
+APP_NAME := GBAEmu
+APP_BUNDLE := $(BIN_DIR)/$(APP_NAME).app
+ICON_PNG := assets/AppIcon.png
+ICONSET_DIR := $(BUILD_DIR)/AppIcon.iconset
+ICON_ICNS := $(BUILD_DIR)/AppIcon.icns
+INFO_PLIST := src/platform/Info.plist
+SHADER_SRC := src/platform/shaders/Shaders.metal
+EMBEDDED_SHADER_H := $(BUILD_DIR)/generated/EmbeddedShaders.h
+WALLPAPER_PNG := assets/DefaultWallpaper.png
 
-.PHONY: all check test bench bench-accel bench-report pgo clean run directories
+.PHONY: all app open-app install-app check test bench bench-accel bench-report pgo clean run directories
 
-all: directories $(TARGET)
+all: directories $(TARGET) $(APP_BUNDLE)
+
+app: directories $(APP_BUNDLE)
+
+open-app: app
+	@open "$(APP_BUNDLE)"
+
+install-app: app
+	@echo "正在安装 $(APP_NAME).app 至 /Applications..."
+	@rm -rf "/Applications/$(APP_NAME).app"
+	@ditto "$(APP_BUNDLE)" "/Applications/$(APP_NAME).app"
+	@echo "已安装至 /Applications/$(APP_NAME).app"
 
 check: test
 
@@ -62,6 +82,37 @@ $(TARGET): $(CORE_OBJS) $(PLATFORM_OBJS)
 	@echo "Linking $@"
 	@$(CXX) $(LDFLAGS) $(PLATFORM_LDFLAGS) -o $@ $^
 
+$(ICON_ICNS): $(ICON_PNG)
+	@echo "Generating $@"
+	@rm -rf "$(ICONSET_DIR)"
+	@mkdir -p "$(ICONSET_DIR)"
+	@sips -s format png -z 16 16     "$(ICON_PNG)" --out "$(ICONSET_DIR)/icon_16x16.png" >/dev/null
+	@sips -s format png -z 32 32     "$(ICON_PNG)" --out "$(ICONSET_DIR)/icon_16x16@2x.png" >/dev/null
+	@sips -s format png -z 32 32     "$(ICON_PNG)" --out "$(ICONSET_DIR)/icon_32x32.png" >/dev/null
+	@sips -s format png -z 64 64     "$(ICON_PNG)" --out "$(ICONSET_DIR)/icon_32x32@2x.png" >/dev/null
+	@sips -s format png -z 128 128   "$(ICON_PNG)" --out "$(ICONSET_DIR)/icon_128x128.png" >/dev/null
+	@sips -s format png -z 256 256   "$(ICON_PNG)" --out "$(ICONSET_DIR)/icon_128x128@2x.png" >/dev/null
+	@sips -s format png -z 256 256   "$(ICON_PNG)" --out "$(ICONSET_DIR)/icon_256x256.png" >/dev/null
+	@sips -s format png -z 512 512   "$(ICON_PNG)" --out "$(ICONSET_DIR)/icon_256x256@2x.png" >/dev/null
+	@sips -s format png -z 512 512   "$(ICON_PNG)" --out "$(ICONSET_DIR)/icon_512x512.png" >/dev/null
+	@cp "$(ICON_PNG)" "$(ICONSET_DIR)/icon_512x512@2x.png"
+	@iconutil -c icns "$(ICONSET_DIR)" -o "$@"
+	@rm -rf "$(ICONSET_DIR)"
+
+$(APP_BUNDLE): $(TARGET) $(ICON_ICNS) $(INFO_PLIST) $(SHADER_SRC) $(WALLPAPER_PNG)
+	@echo "Bundling $@"
+	@rm -rf "$@"
+	@mkdir -p "$@/Contents/MacOS" "$@/Contents/Resources"
+	@cp "$(TARGET)" "$@/Contents/MacOS/$(APP_NAME)"
+	@chmod +x "$@/Contents/MacOS/$(APP_NAME)"
+	@cp "$(INFO_PLIST)" "$@/Contents/Info.plist"
+	@cp "$(ICON_ICNS)" "$@/Contents/Resources/AppIcon.icns"
+	@cp "$(SHADER_SRC)" "$@/Contents/Resources/Shaders.metal"
+	@cp "$(WALLPAPER_PNG)" "$@/Contents/Resources/DefaultWallpaper.png"
+	@printf 'APPL????' > "$@/Contents/PkgInfo"
+	@codesign --force --deep --sign - "$@"
+	@touch "$@"
+
 directories:
 	@mkdir -p $(BUILD_DIR) $(BIN_DIR)
 
@@ -85,7 +136,11 @@ $(BUILD_DIR)/test/%.o: $(SRC_DIR)/test/%.mm
 	@echo "Compiling $<"
 	@$(CXX) $(OBJCXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/platform/%.o: $(SRC_DIR)/platform/%.mm
+$(EMBEDDED_SHADER_H): $(SHADER_SRC)
+	@mkdir -p $(dir $@)
+	@python3 -c 'import pathlib; s=pathlib.Path("$(SHADER_SRC)").read_text(encoding="utf-8"); pathlib.Path("$@").write_text("#pragma once\nstatic const char kEmbeddedShadersMetal[] = R\"GBA_METAL_SRC(\n" + s + "\n)GBA_METAL_SRC\";\n", encoding="utf-8")'
+
+$(BUILD_DIR)/platform/%.o: $(SRC_DIR)/platform/%.mm $(EMBEDDED_SHADER_H)
 	@mkdir -p $(dir $@)
 	@echo "Compiling $<"
 	@$(CXX) $(OBJCXXFLAGS) -c $< -o $@

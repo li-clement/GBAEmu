@@ -1,5 +1,7 @@
 #import <MetalKit/MetalKit.h>
 
+@class CheatEntryModel;
+
 // 渲染与硬件加速管线模式
 typedef NS_ENUM(NSInteger, RenderPipelineMode) {
   RenderPipelineModeAMXAuto = 0,    // 默认：混合软件 PPU + Auto(Accelerate AMX 3x + NEON)
@@ -33,12 +35,31 @@ typedef struct {
   RenderPipelineMode mode;
   UpscaleFilterMode filterMode;
   BOOL lcdColorEnabled;
+  uint32_t activeCheatCount;
+  BOOL cheatsEnabled;
 } EmulatorPerfSnapshot;
 
 @interface MetalView : MTKView <MTKViewDelegate>
+@property(nonatomic, copy) void (^onROMLoaded)(NSString *romPath);
 - (void)loadROM:(NSData *)romData;
 - (void)loadROM:(NSData *)romData fromPath:(NSString *)path;
+- (BOOL)isGameLoaded;
+- (NSString *)currentROMPath;
+- (NSString *)currentROMTitle;
+- (NSString *)currentROMGameCode;
+- (uint32_t)currentROMFingerprint;
+- (void)setCheatsEnabled:(BOOL)enabled;
+- (BOOL)cheatsEnabled;
+- (NSUInteger)enabledCheatCount;
+- (NSUInteger)totalCheatCount;
+- (void)applyCheatEntries:(NSArray<CheatEntryModel *> *)entries
+                  enabled:(BOOL)enabled;
+- (BOOL)selectBiosDirectory:(NSString *)dirPath errorMessage:(NSString **)errorMsg;
+- (BOOL)hasLoadedBIOS;
+- (NSString *)loadedBiosPath;
+- (NSString *)savedBiosDirectory;
 - (void)saveSave; // 将存档写入 .sav 文件
+- (void)shutdown; // 幂等停止仿真线程与音频输出并落盘存档
 
 // 即时存档与读档（槽位 1..5 或任意路径）
 - (BOOL)saveStateToSlot:(NSInteger)slot errorMessage:(NSString **)errorMsg;
