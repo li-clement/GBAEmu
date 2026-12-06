@@ -100,8 +100,11 @@ uint8_t *Bus::getDMAPointer(uint32_t addr, uint32_t byteLen, bool isWrite,
   }
   case 0x07: {
     uint32_t off = addr & 0x3FFu;
-    if (off + byteLen <= 0x400u)
+    if (off + byteLen <= 0x400u) {
+      if (isWrite)
+        oamDirty_ = true;
       return oam.data() + off;
+    }
     return nullptr;
   }
   case 0x08:
@@ -400,8 +403,9 @@ bool Bus::deserialize(StateReader &r) {
       !r.readBool(vectorTableWritable_)) {
     return false;
   }
-  // 恢复调色板后标记脏标志，确保 PPU 立刻重建 512 项 RGBA 缓存
+  // 恢复调色板与 OAM 后标记脏标志，确保 PPU 立刻重建 512 项 RGBA 缓存与行级精灵索引表
   markPaletteDirty();
+  markOamDirty();
   return r.ok();
 }
 

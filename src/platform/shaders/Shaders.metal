@@ -29,6 +29,16 @@ inline float4 expandColor5(uint16_t color15) {
     return float4(r, g, b, 1.0f);
 }
 
+// 整数 8-bit 精确解包，与软件 PPU expand5to8((c << 3) | (c >> 2)) 完全一致
+inline uint3 expandColor5u8(uint16_t color15) {
+    uint r5 = uint(color15 & 0x1Fu);
+    uint g5 = uint((color15 >> 5) & 0x1Fu);
+    uint b5 = uint((color15 >> 10) & 0x1Fu);
+    return uint3((r5 << 3) | (r5 >> 2),
+                 (g5 << 3) | (g5 >> 2),
+                 (b5 << 3) | (b5 >> 2));
+}
+
 // 片段着色器：采样 + CAS 锐化（inlined，无中间 texture）
 fragment float4 fragmentShader(VertexOut in [[ stage_in ]],
                               texture2d<float> colorTexture [[ texture(0) ]],
@@ -162,42 +172,106 @@ inline bool hitWinAxis(int pos, uint16_t reg) {
     return pos >= v1 || pos < v2;
 }
 
+// 扫描线硬件寄存器快照（80 字节，与 Core::PPU::ScanlineState 逐字节一致）
+struct ScanlineState {
+    uint16_t dispcnt;
+    uint16_t bldcnt;
+    uint16_t bldalpha;
+    uint16_t bldy;
+    uint16_t win0h;
+    uint16_t win1h;
+    uint16_t win0v;
+    uint16_t win1v;
+    uint16_t winin;
+    uint16_t winout;
+    uint16_t bgcnt[4];
+    uint16_t pad0;
+    uint16_t pad1;
+    uint16_t bghofs[4];
+    uint16_t bgvofs[4];
+    int16_t bg2pa;
+    int16_t bg2pb;
+    int16_t bg2pc;
+    int16_t bg2pd;
+    int16_t bg3pa;
+    int16_t bg3pb;
+    int16_t bg3pc;
+    int16_t bg3pd;
+    int32_t bg2x;
+    int32_t bg2y;
+    int32_t bg3x;
+    int32_t bg3y;
+};
+
+// 每条扫描线活跃 OAM 精灵预裁剪索引表（272 字节，与 Core::PPU::LineOamList 逐字节一致）
+struct LineOamList {
+    uint16_t count;
+    uint16_t winCount;
+    uint8_t hasSemiObj;
+    uint8_t pad[11];
+    uint8_t indices[128];
+    uint8_t winIndices[128];
+};
+
+// 双层像素优先级插入，维护 Top（最靠前）与 Bottom（次靠前）用于硬件混合
+inline void pushLayered(thread uint3 &topRGB, thread uint8_t &topOrder,
+                        thread uint8_t &topLayer, thread uint8_t &topSemi,
+                        thread uint3 &botRGB, thread uint8_t &botOrder,
+                        thread uint8_t &botLayer,
+                        uint3 color, uint8_t order, uint8_t layerBit, uint8_t semiObj) {
+    if (order < topOrder) {
+        botRGB = topRGB;
+        botOrder = topOrder;
+        botLayer = topLayer;
+
+        topRGB = color;
+        topOrder = order;
+        topLayer = layerBit;
+        topSemi = semiObj;
+    } else if (order < botOrder) {
+        botRGB = color;
+        botOrder = order;
+        botLayer = layerBit;
+    }
+}
+
 // ======================================
 // 【核心 GPU PPU 模块 (Compute shader)】
-// 从 zero-copy buffers 中解析寄存器、VRAM、调色板和 OAM
+// 支持逐行 HBlank 寄存器快照、每行活跃 OAM 预裁剪表、硬件窗口与双层 Alpha/Brightness 混合
 // ======================================
 kernel void ppg_compute_shader(texture2d<float, access::write> outTexture [[texture(0)]],
                                constant uint8_t *vram [[buffer(0)]],
                                constant uint8_t *pal [[buffer(1)]],
                                constant uint8_t *oam [[buffer(2)]],
-                               constant uint8_t *io_regs [[buffer(3)]],
+                               constant ScanlineState *scanlines [[buffer(3)]],
+                               constant LineOamList *oamRows [[buffer(4)]],
                                uint2 gridPos [[thread_position_in_grid]]) {
     
     // Bounds check
     if (gridPos.x >= 240 || gridPos.y >= 160) return;
+
+    constant ScanlineState &st = scanlines[gridPos.y];
+    constant LineOamList &oamRow = oamRows[gridPos.y];
     
-    // 获取全局显示控制寄存器
-    uint16_t dispcnt = *(constant uint16_t*)(&io_regs[0x000]);
+    // 获取当前扫描线的全局显示控制寄存器
+    uint16_t dispcnt = st.dispcnt;
     int mode = dispcnt & 0x7;
     bool mapping1D = (dispcnt & (1 << 6)) != 0;
 
     // 计算当前像素的 6-bit GBA 硬件窗口可见性掩码（WIN0 > WIN1 > OBJWIN > WINOUT）
     uint8_t winMask = 0x3F;
     if ((dispcnt & 0xE000u) != 0) {
-        uint16_t winin = *(constant uint16_t*)(&io_regs[0x048]);
-        uint16_t winout = *(constant uint16_t*)(&io_regs[0x04A]);
-        winMask = uint8_t(winout & 0x3Fu);
+        winMask = uint8_t(st.winout & 0x3Fu);
 
-        // 先检查 OBJ Window（gfxMode == 2）
-        if ((dispcnt & 0x8000u) && (dispcnt & (1 << 12))) {
-            uint8_t objWinCtrl = uint8_t((winout >> 8) & 0x3Fu);
-            for (int i = 0; i < 128; i++) {
+        // 先检查 OBJ Window（仅遍历本行活跃 OBJ Window 精灵）
+        if ((dispcnt & 0x8000u) && (dispcnt & (1 << 12)) && oamRow.winCount > 0) {
+            uint8_t objWinCtrl = uint8_t((st.winout >> 8) & 0x3Fu);
+            for (uint16_t wIdx = 0; wIdx < oamRow.winCount; ++wIdx) {
+                int i = int(oamRow.winIndices[wIdx]);
                 uint16_t attr0 = *(constant uint16_t*)(&oam[i * 8 + 0]);
                 int objMode = (attr0 >> 8) & 3;
-                int gfxMode = (attr0 >> 10) & 3;
-                if (objMode == 2 || gfxMode != 2) continue;
                 int shape = (attr0 >> 14) & 3;
-                if (shape == 3) continue;
+                if (objMode == 2 || shape == 3) continue;
 
                 uint16_t attr1 = *(constant uint16_t*)(&oam[i * 8 + 2]);
                 uint16_t attr2 = *(constant uint16_t*)(&oam[i * 8 + 4]);
@@ -223,137 +297,129 @@ kernel void ppg_compute_shader(texture2d<float, access::write> outTexture [[text
         }
         // WIN1 优先级高于 OBJ Window
         if (dispcnt & 0x4000u) {
-            uint16_t win1h = *(constant uint16_t*)(&io_regs[0x042]);
-            uint16_t win1v = *(constant uint16_t*)(&io_regs[0x046]);
-            if (hitWinAxis(int(gridPos.x), win1h) && hitWinAxis(int(gridPos.y), win1v)) {
-                winMask = uint8_t((winin >> 8) & 0x3Fu);
+            if (hitWinAxis(int(gridPos.x), st.win1h) && hitWinAxis(int(gridPos.y), st.win1v)) {
+                winMask = uint8_t((st.winin >> 8) & 0x3Fu);
             }
         }
         // WIN0 优先级最高
         if (dispcnt & 0x2000u) {
-            uint16_t win0h = *(constant uint16_t*)(&io_regs[0x040]);
-            uint16_t win0v = *(constant uint16_t*)(&io_regs[0x044]);
-            if (hitWinAxis(int(gridPos.x), win0h) && hitWinAxis(int(gridPos.y), win0v)) {
-                winMask = uint8_t(winin & 0x3Fu);
+            if (hitWinAxis(int(gridPos.x), st.win0h) && hitWinAxis(int(gridPos.y), st.win0v)) {
+                winMask = uint8_t(st.winin & 0x3Fu);
             }
         }
     }
     
-    // 第一图层打底色：调色板 [0]
+    // 双层像素排序槽，以 Backdrop 调色板 [0] 初始化
     uint16_t backdrop15 = *(constant uint16_t*)(&pal[0]);
-    float4 finalColor = expandColor5(backdrop15);
-    int bestPrio = 4;
+    uint3 backdropRGB = expandColor5u8(backdrop15);
+    uint3 topRGB = backdropRGB;
+    uint3 botRGB = backdropRGB;
+    uint8_t topOrder = 32;
+    uint8_t botOrder = 32;
+    uint8_t topLayer = uint8_t(1u << 5);
+    uint8_t botLayer = uint8_t(1u << 5);
+    uint8_t topSemi = 0;
     
     // ----- 【图层 1：Tile Background (Mode 0, 1, 2)】 -----
     if (mode == 0 || mode == 1 || mode == 2) {
-        // Mode 0: BG0, BG1, BG2, BG3 (All Text)
-        // Mode 1: BG0, BG1 (Text), BG2 (Affine)
-        // Mode 2: BG2, BG3 (All Affine)
-        for (int bg = 3; bg >= 0; bg--) {
+        for (int bg = 0; bg < 4; bg++) {
             bool enable = false;
             bool isAffine = false;
             
-            if (bg == 0 && mode < 2) enable = dispcnt & (1 << 8);
-            if (bg == 1 && mode < 2) enable = dispcnt & (1 << 9);
-            if (bg == 2) { enable = dispcnt & (1 << 10); isAffine = (mode > 0); }
-            if (bg == 3 && mode != 1) { enable = dispcnt & (1 << 11); isAffine = (mode == 2); }
+            if (bg == 0 && mode < 2) enable = (dispcnt & (1 << 8)) != 0;
+            if (bg == 1 && mode < 2) enable = (dispcnt & (1 << 9)) != 0;
+            if (bg == 2) { enable = (dispcnt & (1 << 10)) != 0; isAffine = (mode > 0); }
+            if (bg == 3 && mode != 1) { enable = (dispcnt & (1 << 11)) != 0; isAffine = (mode == 2); }
             
             if (!enable || ((winMask & uint8_t(1u << bg)) == 0)) continue;
             
-            uint16_t bgcnt = *(constant uint16_t*)(&io_regs[0x008 + bg * 2]);
+            uint16_t bgcnt = st.bgcnt[bg];
             int prio = bgcnt & 3;
-            if (prio > bestPrio) continue;
+            uint8_t myOrder = uint8_t((prio << 3) + 1 + bg);
+            if (myOrder >= botOrder) continue;
             
+            uint8_t layerBit = uint8_t(1u << bg);
             int charBaseBlock = (bgcnt >> 2) & 0x3;
             int screenBaseBlock = (bgcnt >> 8) & 0x1F;
             int screenSize = (bgcnt >> 14) & 0x3;
             
             if (!isAffine) {
                 // =============== TEXT BACKGROUND ===============
-                uint16_t hofs = *(constant uint16_t*)(&io_regs[0x010 + bg * 4]) & 0x1FF;
-                uint16_t vofs = *(constant uint16_t*)(&io_regs[0x012 + bg * 4]) & 0x1FF;
+                uint16_t hofs = st.bghofs[bg] & 0x1FFu;
+                uint16_t vofs = st.bgvofs[bg] & 0x1FFu;
                 int colorMode = (bgcnt >> 7) & 1; // 0 = 4BPP, 1 = 8BPP
                 
                 int width = (screenSize & 1) ? 512 : 256;
                 int height = (screenSize & 2) ? 512 : 256;
                 
-                int effectiveX = (gridPos.x + hofs) & (width - 1);
-                int effectiveY = (gridPos.y + vofs) & (height - 1);
-                int tileX = effectiveX / 8;
-                int tileY = effectiveY / 8;
+                int effectiveX = (int(gridPos.x) + int(hofs)) & (width - 1);
+                int effectiveY = (int(gridPos.y) + int(vofs)) & (height - 1);
+                int tileX = effectiveX >> 3;
+                int tileY = effectiveY >> 3;
                 
-                int blockX = tileX / 32;
-                int blockY = tileY / 32;
+                int blockX = tileX >> 5;
+                int blockY = tileY >> 5;
                 int sbbOffset = 0;
                 if (screenSize == 1) sbbOffset = blockX;
                 else if (screenSize == 2) sbbOffset = blockY;
                 else if (screenSize == 3) sbbOffset = blockY * 2 + blockX;
                 
-                int localTileX = tileX % 32;
-                int localTileY = tileY % 32;
-                int mapIndex = localTileY * 32 + localTileX;
+                int localTileX = tileX & 31;
+                int localTileY = tileY & 31;
+                int mapIndex = (localTileY << 5) | localTileX;
                 
-                uint32_t mapOffsetBase = (screenBaseBlock * 2048);
-                uint32_t currentMapOffset = mapOffsetBase + (sbbOffset * 2048);
-                uint16_t tileInfo = *(constant uint16_t*)(&vram[currentMapOffset + (mapIndex * 2)]);
+                uint32_t mapOffsetBase = uint32_t(screenBaseBlock) * 2048u;
+                uint32_t currentMapOffset = mapOffsetBase + uint32_t(sbbOffset) * 2048u;
+                uint16_t tileInfo = *(constant uint16_t*)(&vram[currentMapOffset + uint32_t(mapIndex) * 2u]);
                 
                 int tileIndex = tileInfo & 0x3FF;
                 int hFlip = (tileInfo >> 10) & 1;
                 int vFlip = (tileInfo >> 11) & 1;
                 int paletteBank = (tileInfo >> 12) & 0xF;
                 
-                int localX = effectiveX % 8;
-                int localY = effectiveY % 8;
+                int localX = effectiveX & 7;
+                int localY = effectiveY & 7;
                 if (hFlip) localX = 7 - localX;
                 if (vFlip) localY = 7 - localY;
                 
-                uint32_t tileOffsetBase = (charBaseBlock * 16384);
+                uint32_t tileOffsetBase = uint32_t(charBaseBlock) * 16384u;
                 if (colorMode == 0) { // 4 BPP
-                    uint32_t tileDataOffset = tileOffsetBase + (tileIndex * 32);
-                    uint8_t byteChunk = vram[tileDataOffset + (localY * 4) + (localX / 2)];
-                    uint8_t colorIndex = (localX & 1) ? ((byteChunk >> 4) & 0xF) : (byteChunk & 0xF);
-                    if (colorIndex != 0 && prio <= bestPrio) {
-                        bestPrio = prio;
+                    uint32_t tileDataOffset = tileOffsetBase + uint32_t(tileIndex) * 32u;
+                    uint8_t byteChunk = vram[tileDataOffset + uint32_t(localY) * 4u + uint32_t(localX >> 1)];
+                    uint8_t colorIndex = (localX & 1) ? ((byteChunk >> 4) & 0xFu) : (byteChunk & 0xFu);
+                    if (colorIndex != 0) {
                         uint16_t bgC15 = *(constant uint16_t*)(&pal[paletteBank * 32 + colorIndex * 2]);
-                        finalColor = expandColor5(bgC15);
+                        pushLayered(topRGB, topOrder, topLayer, topSemi,
+                                    botRGB, botOrder, botLayer,
+                                    expandColor5u8(bgC15), myOrder, layerBit, 0);
                     }
                 } else { // 8 BPP
-                    uint32_t tileDataOffset = tileOffsetBase + (tileIndex * 64);
-                    uint8_t colorIndex = vram[tileDataOffset + (localY * 8) + localX];
-                    if (colorIndex != 0 && prio <= bestPrio) {
-                        bestPrio = prio;
+                    uint32_t tileDataOffset = tileOffsetBase + uint32_t(tileIndex) * 64u;
+                    uint8_t colorIndex = vram[tileDataOffset + uint32_t(localY) * 8u + uint32_t(localX)];
+                    if (colorIndex != 0) {
                         uint16_t bgC15 = *(constant uint16_t*)(&pal[colorIndex * 2]);
-                        finalColor = expandColor5(bgC15);
+                        pushLayered(topRGB, topOrder, topLayer, topSemi,
+                                    botRGB, botOrder, botLayer,
+                                    expandColor5u8(bgC15), myOrder, layerBit, 0);
                     }
                 }
             } else {
                 // =============== AFFINE BACKGROUND ===============
-                int pa_reg = (bg == 2) ? 0x20 : 0x30;
-                int16_t PA = *(constant int16_t*)(&io_regs[pa_reg + 0]);
-                int16_t PB = *(constant int16_t*)(&io_regs[pa_reg + 2]);
-                int16_t PC = *(constant int16_t*)(&io_regs[pa_reg + 4]);
-                int16_t PD = *(constant int16_t*)(&io_regs[pa_reg + 6]);
+                int32_t PA = (bg == 2) ? int32_t(st.bg2pa) : int32_t(st.bg3pa);
+                int32_t PB = (bg == 2) ? int32_t(st.bg2pb) : int32_t(st.bg3pb);
+                int32_t PC = (bg == 2) ? int32_t(st.bg2pc) : int32_t(st.bg3pc);
+                int32_t PD = (bg == 2) ? int32_t(st.bg2pd) : int32_t(st.bg3pd);
+                int32_t refX = (bg == 2) ? st.bg2x : st.bg3x;
+                int32_t refY = (bg == 2) ? st.bg2y : st.bg3y;
                 
-                uint32_t refX_L = *(constant uint16_t*)(&io_regs[pa_reg + 8]);
-                uint32_t refX_H = *(constant uint16_t*)(&io_regs[pa_reg + 10]);
-                int32_t refX = (refX_H << 16) | refX_L;
-                refX = (refX << 4) >> 4; // Sign extend 28-bit
-                
-                uint32_t refY_L = *(constant uint16_t*)(&io_regs[pa_reg + 12]);
-                uint32_t refY_H = *(constant uint16_t*)(&io_regs[pa_reg + 14]);
-                int32_t refY = (refY_H << 16) | refY_L;
-                refY = (refY << 4) >> 4;
-                
-                int32_t texX = refX + gridPos.x * PA + gridPos.y * PB;
-                int32_t texY = refY + gridPos.x * PC + gridPos.y * PD;
-                
+                int32_t texX = refX + int32_t(gridPos.x) * PA + int32_t(gridPos.y) * PB;
+                int32_t texY = refY + int32_t(gridPos.x) * PC + int32_t(gridPos.y) * PD;
                 texX >>= 8;
                 texY >>= 8;
                 
-                int width = 128 << screenSize; 
+                int width = 128 << screenSize;
                 int height = width;
-                
-                bool wraparound = bgcnt & 0x2000;
+                bool wraparound = (bgcnt & 0x2000u) != 0;
                 if (wraparound) {
                     texX &= (width - 1);
                     texY &= (height - 1);
@@ -361,23 +427,24 @@ kernel void ppg_compute_shader(texture2d<float, access::write> outTexture [[text
                     if (texX < 0 || texX >= width || texY < 0 || texY >= height) continue;
                 }
                 
-                int tileX = texX / 8;
-                int tileY = texY / 8;
-                int localX = texX % 8;
-                int localY = texY % 8;
+                int tileX = texX >> 3;
+                int tileY = texY >> 3;
+                int localX = texX & 7;
+                int localY = texY & 7;
                 
-                int mapIndex = tileY * (width / 8) + tileX;
-                uint32_t mapOffsetBase = (screenBaseBlock * 2048);
-                uint8_t tileIndex = vram[mapOffsetBase + mapIndex]; // 8-bit tile index for affine
+                int mapIndex = tileY * (width >> 3) + tileX;
+                uint32_t mapOffsetBase = uint32_t(screenBaseBlock) * 2048u;
+                uint8_t tileIndex = vram[mapOffsetBase + uint32_t(mapIndex)];
                 
-                uint32_t tileOffsetBase = (charBaseBlock * 16384);
-                uint32_t tileDataOffset = tileOffsetBase + (tileIndex * 64);
-                uint8_t colorIndex = vram[tileDataOffset + (localY * 8) + localX];
+                uint32_t tileOffsetBase = uint32_t(charBaseBlock) * 16384u;
+                uint32_t tileDataOffset = tileOffsetBase + uint32_t(tileIndex) * 64u;
+                uint8_t colorIndex = vram[tileDataOffset + uint32_t(localY) * 8u + uint32_t(localX)];
                 
-                if (colorIndex != 0 && prio <= bestPrio) {
-                    bestPrio = prio;
+                if (colorIndex != 0) {
                     uint16_t bgC15 = *(constant uint16_t*)(&pal[colorIndex * 2]);
-                    finalColor = expandColor5(bgC15);
+                    pushLayered(topRGB, topOrder, topLayer, topSemi,
+                                botRGB, botOrder, botLayer,
+                                expandColor5u8(bgC15), myOrder, layerBit, 0);
                 }
             }
         }
@@ -385,59 +452,60 @@ kernel void ppg_compute_shader(texture2d<float, access::write> outTexture [[text
     // ----- 【图层 2：Bitmap FrameBuffer Mode 3/4/5】 -----
     else if (mode == 3) {
         if ((dispcnt & (1 << 10)) && (winMask & 0x04u)) { 
-            uint16_t bgcnt = *(constant uint16_t*)(&io_regs[0x00C]);
-            int prio = bgcnt & 3;
-            if (prio <= bestPrio) {
-                bestPrio = prio;
-                uint32_t lineOffset = gridPos.y * 240 * 2;
-                uint16_t color15 = *(constant uint16_t*)(&vram[lineOffset + gridPos.x * 2]);
-                finalColor = expandColor5(color15);
-            }
+            uint16_t bgcnt = st.bgcnt[2];
+            uint8_t myOrder = uint8_t(((bgcnt & 3) << 3) + 3);
+            uint32_t lineOffset = gridPos.y * 240u * 2u;
+            uint16_t color15 = *(constant uint16_t*)(&vram[lineOffset + gridPos.x * 2u]);
+            pushLayered(topRGB, topOrder, topLayer, topSemi,
+                        botRGB, botOrder, botLayer,
+                        expandColor5u8(color15), myOrder, uint8_t(1u << 2), 0);
         }
     } else if (mode == 4) {
         if ((dispcnt & (1 << 10)) && (winMask & 0x04u)) { 
-            uint16_t bgcnt = *(constant uint16_t*)(&io_regs[0x00C]);
-            int prio = bgcnt & 3;
-            if (prio <= bestPrio) {
-                uint32_t frameOffset = (dispcnt & 0x10) ? 0xA000 : 0x0000;
-                uint32_t lineOffset = frameOffset + (gridPos.y * 240);
-                uint8_t index = vram[lineOffset + gridPos.x];
-                if (index != 0) {
-                    bestPrio = prio;
-                    uint16_t color15 = *(constant uint16_t*)(&pal[index * 2]);
-                    finalColor = expandColor5(color15);
-                }
-            }
+            uint16_t bgcnt = st.bgcnt[2];
+            uint8_t myOrder = uint8_t(((bgcnt & 3) << 3) + 3);
+            uint32_t frameOffset = (dispcnt & 0x10u) ? 0xA000u : 0x0000u;
+            uint32_t lineOffset = frameOffset + (gridPos.y * 240u);
+            uint8_t index = vram[lineOffset + gridPos.x];
+            uint16_t color15 = *(constant uint16_t*)(&pal[index * 2u]);
+            pushLayered(topRGB, topOrder, topLayer, topSemi,
+                        botRGB, botOrder, botLayer,
+                        expandColor5u8(color15), myOrder, uint8_t(1u << 2), 0);
         }
     } else if (mode == 5) {
         if ((dispcnt & (1 << 10)) && (winMask & 0x04u)) {
-            uint16_t bgcnt = *(constant uint16_t*)(&io_regs[0x00C]);
-            int prio = bgcnt & 3;
-            if (prio <= bestPrio) {
-                if (gridPos.x < 160 && gridPos.y < 128) {
-                    bestPrio = prio;
-                    uint32_t frameOffset = (dispcnt & 0x10) ? 0xA000 : 0x0000;
-                    uint32_t lineOffset = frameOffset + (gridPos.y * 160 * 2);
-                    uint16_t color15 = *(constant uint16_t*)(&vram[lineOffset + gridPos.x * 2]);
-                    finalColor = expandColor5(color15);
-                }
+            uint16_t bgcnt = st.bgcnt[2];
+            uint8_t myOrder = uint8_t(((bgcnt & 3) << 3) + 3);
+            if (gridPos.x >= 40 && gridPos.x < 200 && gridPos.y >= 16 && gridPos.y < 144) {
+                uint32_t frameOffset = (dispcnt & 0x10u) ? 0xA000u : 0x0000u;
+                uint32_t lineOffset = frameOffset + ((gridPos.y - 16u) * 160u * 2u);
+                uint16_t color15 = *(constant uint16_t*)(&vram[lineOffset + (gridPos.x - 40u) * 2u]);
+                pushLayered(topRGB, topOrder, topLayer, topSemi,
+                            botRGB, botOrder, botLayer,
+                            expandColor5u8(color15), myOrder, uint8_t(1u << 2), 0);
             }
         }
     }
     
-    // ----- 【图层 3：Sprites (OAM) 遮盖】 -----
-    if ((dispcnt & (1 << 12)) && ((winMask & 0x10u) != 0)) {
-        for (int i = 127; i >= 0; i--) {
+    // ----- 【图层 3：Sprites (OAM) 行预裁剪两阶段合成（防止同层精灵误自混合）】 -----
+    if ((dispcnt & (1 << 12)) && ((winMask & 0x10u) != 0) && oamRow.count > 0) {
+        uint3 objRGB = uint3(0, 0, 0);
+        uint8_t objOrder = 255;
+        uint8_t objSemi = 0;
+
+        for (uint16_t idx = 0; idx < oamRow.count; ++idx) {
+            int i = int(oamRow.indices[idx]);
             uint16_t attr0 = *(constant uint16_t*)(&oam[i * 8 + 0]);
             uint16_t attr1 = *(constant uint16_t*)(&oam[i * 8 + 2]);
             uint16_t attr2 = *(constant uint16_t*)(&oam[i * 8 + 4]);
             
             int prio = (attr2 >> 10) & 3;
-            if (prio > bestPrio) continue;
+            if (mode >= 3 && mode <= 5 && prio > 0) continue;
+            uint8_t myOrder = uint8_t(prio << 3);
+            if (objOrder <= myOrder) continue;
             
             int objMode = (attr0 >> 8) & 3;
             int gfxMode = (attr0 >> 10) & 3;
-            // 跳过隐藏精灵（objMode == 2）与隐形 OBJ Window 遮罩（gfxMode >= 2）
             if (objMode == 2 || gfxMode >= 2) continue;
 
             int shape = (attr0 >> 14) & 3;
@@ -462,17 +530,51 @@ kernel void ppg_compute_shader(texture2d<float, access::write> outTexture [[text
                 int colorMode = (attr0 >> 13) & 1;
                 uint8_t colorIndex = sampleObjTileIndex(
                     vram, attr2 & 0x3FF, colorMode, mapping1D, baseSize.x, texX, texY);
-                if (colorIndex != 0 && prio <= bestPrio) {
-                    bestPrio = prio;
+                if (colorIndex != 0) {
+                    objOrder = myOrder;
+                    objSemi = (gfxMode == 1) ? 1 : 0;
                     uint32_t objPalBase = 0x200;
                     uint16_t c15 = colorMode == 0
                         ? *(constant uint16_t*)(&pal[objPalBase + ((attr2 >> 12) & 0xF) * 32 + colorIndex * 2])
                         : *(constant uint16_t*)(&pal[objPalBase + colorIndex * 2]);
-                    finalColor = expandColor5(c15);
+                    objRGB = expandColor5u8(c15);
                 }
             }
         }
+
+        if (objOrder < 32) {
+            pushLayered(topRGB, topOrder, topLayer, topSemi,
+                        botRGB, botOrder, botLayer,
+                        objRGB, objOrder, uint8_t(1u << 4), objSemi);
+        }
+    }
+
+    // ----- 【阶段 4：硬件 BLDCNT / BLDALPHA / BLDY 颜色混合】 -----
+    uint16_t bldcnt = st.bldcnt;
+    uint3 outRGB = topRGB;
+    int bldMode = (bldcnt >> 6) & 3;
+    uint8_t target1 = uint8_t(bldcnt & 0x3Fu);
+    uint8_t target2 = uint8_t((bldcnt >> 8) & 0x3Fu);
+    bool allowEffect = (winMask & 0x20u) != 0;
+    bool semiHit = (topSemi != 0) && ((botLayer & target2) != 0);
+
+    if (semiHit ||
+        (allowEffect && bldMode == 1 && ((topLayer & target1) != 0) && ((botLayer & target2) != 0))) {
+        int eva = min(16, int(st.bldalpha & 0x1Fu));
+        int evb = min(16, int((st.bldalpha >> 8) & 0x1Fu));
+        int3 blended = (int3(topRGB) * eva + int3(botRGB) * evb) >> 4;
+        outRGB = uint3(clamp(blended, 0, 255));
+    } else if (allowEffect && bldMode == 2 && ((topLayer & target1) != 0)) {
+        int evy = min(16, int(st.bldy & 0x1Fu));
+        int eva = 16 - evy;
+        int3 blended = (int3(topRGB) * eva + int3(255) * evy) >> 4;
+        outRGB = uint3(clamp(blended, 0, 255));
+    } else if (allowEffect && bldMode == 3 && ((topLayer & target1) != 0)) {
+        int evy = min(16, int(st.bldy & 0x1Fu));
+        int eva = 16 - evy;
+        int3 blended = (int3(topRGB) * eva) >> 4;
+        outRGB = uint3(clamp(blended, 0, 255));
     }
     
-    outTexture.write(finalColor, gridPos);
+    outTexture.write(float4(float3(outRGB) / 255.0f, 1.0f), gridPos);
 }

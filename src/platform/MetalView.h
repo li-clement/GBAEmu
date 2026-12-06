@@ -2,10 +2,11 @@
 
 // 渲染与硬件加速管线模式
 typedef NS_ENUM(NSInteger, RenderPipelineMode) {
-  RenderPipelineModeAMXAuto = 0,   // 默认：混合软件 PPU + Auto(Accelerate AMX 3x + NEON)
-  RenderPipelineModeAMXDirect = 1, // 混合软件 PPU + 直接 AMX v2 3x
-  RenderPipelineModeNEON = 2,      // 混合软件 PPU + 纯 NEON 3x
-  RenderPipelineModeMetalGPU = 3,  // 纯 Metal Compute Shader GPU PPU (240x160 + CAS)
+  RenderPipelineModeAMXAuto = 0,    // 默认：混合软件 PPU + Auto(Accelerate AMX 3x + NEON)
+  RenderPipelineModeAccelerate = 1, // 混合软件 PPU + 纯 Accelerate AMX 3x
+  RenderPipelineModeAMXDirect = 2,  // 混合软件 PPU + 直接 AMX v2 3x
+  RenderPipelineModeNEON = 3,       // 混合软件 PPU + 纯 NEON 3x
+  RenderPipelineModeMetalGPU = 4,   // 纯 Metal Compute Shader GPU PPU (OAM裁剪+HBlank+双层混合+CAS)
 };
 
 // 混合 PPU 2D 可分离卷积缩放滤镜模式
@@ -19,7 +20,9 @@ typedef NS_ENUM(NSInteger, UpscaleFilterMode) {
 typedef struct {
   double fps;           // 实际屏幕呈现帧率
   double cpuProcessPct; // 进程真实 CPU 占用率（%，多核累计，与活动监视器同源）
-  double emuFrameMs;    // 单帧仿真+PPU+APU 平均耗时（ms）
+  double emuFrameMs;    // 单帧仿真+PPU+APU+后处理总平均耗时（ms）
+  double coreFrameMs;   // 单帧纯核心仿真（CPU/Bus/Timer/扫描线/APU）耗时（ms）
+  double postFrameMs;   // 单帧后处理/3x超分或 Metal 快照准备耗时（ms）
   double gpuDutyPct;    // Metal GPU 硬件真实执行时间占空比（%）
   double gpuFrameMs;    // 单帧 Metal GPU 硬件平均耗时（ms）
   double amxDutyPct;    // AMX 协处理器真实执行时间占空比（%）

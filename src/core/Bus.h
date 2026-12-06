@@ -173,6 +173,7 @@ public:
       return;
     case 0x07:
       oam[addr & 0x3FFu] = value;
+      oamDirty_ = true;
       return;
     default:
       write8Slow(addr, value);
@@ -197,6 +198,7 @@ public:
       return;
     case 0x07:
       store16LE(&oam[addr & 0x3FEu], value);
+      oamDirty_ = true;
       return;
     default:
       write16Slow(addr, value);
@@ -221,6 +223,7 @@ public:
       return;
     case 0x07:
       store32LE(&oam[addr & 0x3FCu], value);
+      oamDirty_ = true;
       return;
     default:
       write32Slow(addr, value);
@@ -242,10 +245,13 @@ public:
   const uint8_t *getOAMPointer() const { return oam.data(); }
   const uint8_t *getIORegsPointer() const { return io_regs.data(); }
 
-  // 调色板脏标记（供 PPU 维护 512 项 RGBA 查找表）
+  // 调色板与 OAM 脏标记（供 PPU 维护 RGBA 查找表与行级精灵索引表）
   inline bool isPaletteDirty() const { return paletteDirty_; }
   inline void clearPaletteDirty() { paletteDirty_ = false; }
   inline void markPaletteDirty() { paletteDirty_ = true; }
+  inline bool isOamDirty() const { return oamDirty_; }
+  inline void clearOamDirty() { oamDirty_ = false; }
+  inline void markOamDirty() { oamDirty_ = true; }
 
   // Fast direct IO access for performance hot paths
   inline uint16_t readIO16Direct(uint16_t offset) const {
@@ -323,6 +329,7 @@ private:
 
   bool hasEEPROM_ = false;
   bool paletteDirty_ = true;
+  bool oamDirty_ = true;
 
   APU *apu = nullptr;
   Backup *backup = nullptr;

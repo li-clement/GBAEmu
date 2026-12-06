@@ -79,10 +79,12 @@
 @property(strong, nonatomic) NSLayoutConstraint *hudHeightConstraint;
 @property(strong, nonatomic) NSTimer *perfTimer;
 @property(assign, nonatomic) BOOL hudVisible;
+@property(assign, nonatomic) BOOL hudDetailBreakdown;
 @property(strong, nonatomic) NSArray<NSMenuItem *> *modeMenuItems;
 @property(strong, nonatomic) NSArray<NSMenuItem *> *filterMenuItems;
 @property(strong, nonatomic) NSMenuItem *lcdMenuItem;
 @property(strong, nonatomic) NSMenuItem *hudMenuItem;
+@property(strong, nonatomic) NSMenuItem *detailHudMenuItem;
 @property(strong, nonatomic) id<NSObject> activityToken;
 
 // 即时存档菜单状态与 HUD 轻提示
@@ -138,6 +140,7 @@ static NSColor *colorForLoad(double pct, double warnPct, double highPct,
   // 构建顶栏 HUD + 下方 MetalView 容器布局
   NSView *container = [[NSView alloc] initWithFrame:frame];
   self.hudVisible = YES;
+  self.hudDetailBreakdown = NO;
   self.currentStateSlot = 1;
   self.hudToastExpire = std::chrono::steady_clock::time_point{};
 
@@ -293,52 +296,90 @@ static NSColor *colorForLoad(double pct, double warnPct, double highPct,
              colorForFps(snap.fps), boldMonoFont);
   appendPart(@" │ ", dimColor, monoFont);
 
-  // CPU（Mach 进程真实占用 + 单帧仿真耗时）
-  appendPart(@"CPU ", labelColor, monoFont);
-  appendPart([NSString stringWithFormat:@"%4.1f%% (%.2fms)",
-                                        snap.cpuProcessPct, snap.emuFrameMs],
-             colorForLoad(snap.cpuProcessPct, 80.0, 140.0, cpuBaseColor),
-             boldMonoFont);
-  appendPart(@" │ ", dimColor, monoFont);
+  if (self.hudDetailBreakdown) {
+    // 详细帧耗时分布视图：直观对比 Core / Post / GPU / AMX / NEON 毫秒耗时
+    appendPart(@"Core ", labelColor, monoFont);
+    appendPart([NSString stringWithFormat:@"%4.2fms", snap.coreFrameMs],
+               cpuBaseColor, boldMonoFont);
+    appendPart(@" │ ", dimColor, monoFont);
 
-  // GPU（Metal GPUStartTime/GPUEndTime 硬件占空比与帧耗时）
-  appendPart(@"GPU ", labelColor, monoFont);
-  appendPart([NSString stringWithFormat:@"%4.1f%% (%.2fms)", snap.gpuDutyPct,
-                                        snap.gpuFrameMs],
-             colorForLoad(snap.gpuDutyPct, 45.0, 80.0, gpuBaseColor),
-             boldMonoFont);
-  appendPart(@" │ ", dimColor, monoFont);
+    appendPart(@"Post ", labelColor, monoFont);
+    appendPart([NSString stringWithFormat:@"%4.2fms", snap.postFrameMs],
+               amxBaseColor, boldMonoFont);
+    appendPart(@" │ ", dimColor, monoFont);
 
-  // AMX（Apple Matrix Coprocessor 占空比与单帧耗时）
-  appendPart(@"AMX ", labelColor, monoFont);
-  if (snap.mode == RenderPipelineModeMetalGPU ||
-      snap.mode == RenderPipelineModeNEON ||
-      (snap.amxDutyPct < 0.05 && snap.amxFrameMs < 0.005)) {
-    appendPart(@"IDLE", dimColor, monoFont);
+    appendPart(@"GPU ", labelColor, monoFont);
+    appendPart([NSString stringWithFormat:@"%4.2fms", snap.gpuFrameMs],
+               gpuBaseColor, boldMonoFont);
+    appendPart(@" │ ", dimColor, monoFont);
+
+    appendPart(@"AMX ", labelColor, monoFont);
+    if (snap.mode == RenderPipelineModeMetalGPU ||
+        snap.mode == RenderPipelineModeNEON ||
+        (snap.amxDutyPct < 0.05 && snap.amxFrameMs < 0.005)) {
+      appendPart(@"IDLE", dimColor, monoFont);
+    } else {
+      appendPart([NSString stringWithFormat:@"%4.2fms", snap.amxFrameMs],
+                 amxBaseColor, boldMonoFont);
+    }
+    appendPart(@" │ ", dimColor, monoFont);
+
+    appendPart(@"NEON ", labelColor, monoFont);
+    appendPart([NSString stringWithFormat:@"%4.2fms", snap.neonFrameMs],
+               neonBaseColor, monoFont);
+    appendPart(@" │ ", dimColor, monoFont);
+
+    appendPart([NSString stringWithFormat:@"CPU %4.1f%%", snap.cpuProcessPct],
+               colorForLoad(snap.cpuProcessPct, 80.0, 140.0, cpuBaseColor),
+               monoFont);
+    appendPart(@" │ ", dimColor, monoFont);
   } else {
-    appendPart([NSString stringWithFormat:@"%4.1f%% (%.2fms)", snap.amxDutyPct,
-                                          snap.amxFrameMs],
-               colorForLoad(snap.amxDutyPct, 35.0, 70.0, amxBaseColor),
+    // 默认紧凑硬件监控视图
+    appendPart(@"CPU ", labelColor, monoFont);
+    appendPart([NSString stringWithFormat:@"%4.1f%% (%.2fms)",
+                                          snap.cpuProcessPct, snap.emuFrameMs],
+               colorForLoad(snap.cpuProcessPct, 80.0, 140.0, cpuBaseColor),
                boldMonoFont);
+    appendPart(@" │ ", dimColor, monoFont);
+
+    appendPart(@"GPU ", labelColor, monoFont);
+    appendPart([NSString stringWithFormat:@"%4.1f%% (%.2fms)", snap.gpuDutyPct,
+                                          snap.gpuFrameMs],
+               colorForLoad(snap.gpuDutyPct, 45.0, 80.0, gpuBaseColor),
+               boldMonoFont);
+    appendPart(@" │ ", dimColor, monoFont);
+
+    appendPart(@"AMX ", labelColor, monoFont);
+    if (snap.mode == RenderPipelineModeMetalGPU ||
+        snap.mode == RenderPipelineModeNEON ||
+        (snap.amxDutyPct < 0.05 && snap.amxFrameMs < 0.005)) {
+      appendPart(@"IDLE", dimColor, monoFont);
+    } else {
+      appendPart([NSString stringWithFormat:@"%4.1f%% (%.2fms)", snap.amxDutyPct,
+                                            snap.amxFrameMs],
+                 colorForLoad(snap.amxDutyPct, 35.0, 70.0, amxBaseColor),
+                 boldMonoFont);
+    }
+    appendPart(@" │ ", dimColor, monoFont);
+
+    appendPart(@"NEON ", labelColor, monoFont);
+    appendPart([NSString stringWithFormat:@"%4.1f%%", snap.neonDutyPct],
+               colorForLoad(snap.neonDutyPct, 40.0, 75.0, neonBaseColor),
+               monoFont);
+    appendPart(@" │ ", dimColor, monoFont);
+
+    appendPart([NSString stringWithFormat:@"%.0fMB", snap.memoryMB], memColor,
+               monoFont);
+    appendPart(@" │ ", dimColor, monoFont);
   }
-  appendPart(@" │ ", dimColor, monoFont);
-
-  // NEON（ARM64 SIMD 占空比与单帧耗时）
-  appendPart(@"NEON ", labelColor, monoFont);
-  appendPart([NSString stringWithFormat:@"%4.1f%%", snap.neonDutyPct],
-             colorForLoad(snap.neonDutyPct, 40.0, 75.0, neonBaseColor),
-             monoFont);
-  appendPart(@" │ ", dimColor, monoFont);
-
-  // 内存 RSS 与当前管线标签
-  appendPart([NSString stringWithFormat:@"%.0fMB", snap.memoryMB], memColor,
-             monoFont);
-  appendPart(@" │ ", dimColor, monoFont);
 
   NSString *modeTag = @"AMX+NEON 3x";
   switch (snap.mode) {
   case RenderPipelineModeAMXAuto:
     modeTag = @"AMX+NEON 3x";
+    break;
+  case RenderPipelineModeAccelerate:
+    modeTag = @"Accelerate 3x";
     break;
   case RenderPipelineModeAMXDirect:
     modeTag = @"AMXDirect 3x";
@@ -466,25 +507,32 @@ static NSColor *colorForLoad(double pct, double warnPct, double highPct,
       keyEquivalent:@"1"];
   mAuto.tag = RenderPipelineModeAMXAuto;
 
+  NSMenuItem *mAccel = [[NSMenuItem alloc]
+      initWithTitle:@"纯 Accelerate AMX 3x (Accelerate)"
+             action:@selector(selectRenderMode:)
+      keyEquivalent:@"2"];
+  mAccel.tag = RenderPipelineModeAccelerate;
+
   NSMenuItem *mDirect = [[NSMenuItem alloc]
       initWithTitle:@"直接 AMX v2 3x (AMXDirect)"
              action:@selector(selectRenderMode:)
-      keyEquivalent:@"2"];
+      keyEquivalent:@"3"];
   mDirect.tag = RenderPipelineModeAMXDirect;
 
   NSMenuItem *mNeon = [[NSMenuItem alloc]
       initWithTitle:@"纯 NEON 3x (NEON)"
              action:@selector(selectRenderMode:)
-      keyEquivalent:@"3"];
+      keyEquivalent:@"4"];
   mNeon.tag = RenderPipelineModeNEON;
 
   NSMenuItem *mMetal = [[NSMenuItem alloc]
-      initWithTitle:@"纯 Metal GPU (240x160 + CAS)"
+      initWithTitle:@"纯 Metal GPU (OAM裁剪+HBlank+CAS)"
              action:@selector(selectRenderMode:)
-      keyEquivalent:@"4"];
+      keyEquivalent:@"5"];
   mMetal.tag = RenderPipelineModeMetalGPU;
 
   [engineMenu addItem:mAuto];
+  [engineMenu addItem:mAccel];
   [engineMenu addItem:mDirect];
   [engineMenu addItem:mNeon];
   [engineMenu addItem:mMetal];
@@ -493,19 +541,19 @@ static NSColor *colorForLoad(double pct, double warnPct, double highPct,
   NSMenuItem *fSharp = [[NSMenuItem alloc]
       initWithTitle:@"画质: 锐利像素 3x (PixelSharp)"
              action:@selector(selectUpscaleFilter:)
-      keyEquivalent:@"5"];
+      keyEquivalent:@"6"];
   fSharp.tag = UpscaleFilterModePixelSharp;
 
   NSMenuItem *fGrid = [[NSMenuItem alloc]
       initWithTitle:@"画质: GBA 点阵微格 3x (LCDGrid)"
              action:@selector(selectUpscaleFilter:)
-      keyEquivalent:@"6"];
+      keyEquivalent:@"7"];
   fGrid.tag = UpscaleFilterModeLCDGrid;
 
   NSMenuItem *fLanczos = [[NSMenuItem alloc]
       initWithTitle:@"画质: 柔和抗锯齿 3x (Lanczos3)"
              action:@selector(selectUpscaleFilter:)
-      keyEquivalent:@"7"];
+      keyEquivalent:@"8"];
   fLanczos.tag = UpscaleFilterModeLanczos3;
 
   [engineMenu addItem:fSharp];
@@ -525,7 +573,13 @@ static NSColor *colorForLoad(double pct, double warnPct, double highPct,
       keyEquivalent:@"i"];
   [engineMenu addItem:self.hudMenuItem];
 
-  self.modeMenuItems = @[ mAuto, mDirect, mNeon, mMetal ];
+  self.detailHudMenuItem = [[NSMenuItem alloc]
+      initWithTitle:@"显示详细帧耗时分布"
+             action:@selector(toggleHudDetail:)
+      keyEquivalent:@"d"];
+  [engineMenu addItem:self.detailHudMenuItem];
+
+  self.modeMenuItems = @[ mAuto, mAccel, mDirect, mNeon, mMetal ];
   self.filterMenuItems = @[ fSharp, fGrid, fLanczos ];
 }
 
@@ -548,6 +602,9 @@ static NSColor *colorForLoad(double pct, double warnPct, double highPct,
                                : NSControlStateValueOff;
   self.hudMenuItem.state =
       self.hudVisible ? NSControlStateValueOn : NSControlStateValueOff;
+  self.detailHudMenuItem.enabled = self.hudVisible;
+  self.detailHudMenuItem.state =
+      self.hudDetailBreakdown ? NSControlStateValueOn : NSControlStateValueOff;
 
   self.quickSaveMenuItem.title = [NSString
       stringWithFormat:@"快速即时存档 (槽位 %ld)", (long)self.currentStateSlot];
@@ -683,6 +740,14 @@ static NSColor *colorForLoad(double pct, double warnPct, double highPct,
   if (self.hudVisible) {
     [self refreshPerfHud];
   }
+  [self.window makeFirstResponder:self.metalView];
+}
+
+- (void)toggleHudDetail:(id)sender {
+  (void)sender;
+  self.hudDetailBreakdown = !self.hudDetailBreakdown;
+  [self syncMenuStates];
+  [self refreshPerfHud];
   [self.window makeFirstResponder:self.metalView];
 }
 

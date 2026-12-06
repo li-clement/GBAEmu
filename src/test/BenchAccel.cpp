@@ -249,7 +249,7 @@ void benchAudioMixAndFIR(const std::vector<Backend> &backends) {
 int main() {
   std::vector<Backend> backends;
   for (Backend b : {Backend::Scalar, Backend::NEON, Backend::Accelerate,
-                    Backend::AMXDirect}) {
+                    Backend::AMXDirect, Backend::Auto}) {
     if (isBackendAvailable(b))
       backends.push_back(b);
   }

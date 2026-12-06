@@ -195,6 +195,7 @@ float *PPU::AlignedBuffer::ensure(size_t count) {
 PPU::PPU(std::shared_ptr<Bus> bus) : bus(bus) {
   std::fill_n(palCache32_, 512, 0xFF000000u);
   std::memset(scanlines_, 0, sizeof(scanlines_));
+  std::memset(oamRows_, 0, sizeof(oamRows_));
 }
 
 PPU::~PPU() {}
@@ -220,6 +221,131 @@ void PPU::updatePaletteCache() {
 const PPU::ScanlineState &PPU::getScanlineState(int line) const {
   int clamped = std::clamp(line, 0, 159);
   return scanlines_[clamped];
+}
+
+void PPU::buildOamRowTable(const uint8_t *oam, LineOamList outRows[160]) {
+  for (int l = 0; l < 160; ++l) {
+    outRows[l].count = 0;
+    outRows[l].winCount = 0;
+    outRows[l].hasSemiObj = 0;
+  }
+  if (!oam)
+    return;
+
+  for (int i = 0; i < 128; ++i) {
+    const int off = i * 8;
+    const uint16_t attr0 = Bus::load16LE(&oam[off]);
+    const int objMode = (attr0 >> 8) & 0x3;
+    const int gfxMode = (attr0 >> 10) & 0x3;
+    // objMode == 2 为隐藏精灵，gfxMode == 3 为硬件禁用
+    if (objMode == 2 || gfxMode == 3)
+      continue;
+
+    const int shape = (attr0 >> 14) & 0x3;
+    if (shape == 3)
+      continue;
+
+    const uint16_t attr1 = Bus::load16LE(&oam[off + 2]);
+    const int size = (attr1 >> 14) & 0x3;
+    const int width = kObjSizes[shape][size][0];
+    const int height = kObjSizes[shape][size][1];
+    const bool isDoubleSize = (objMode == 3);
+    const int boxW = isDoubleSize ? (width * 2) : width;
+    const int boxH = isDoubleSize ? (height * 2) : height;
+
+    int x = attr1 & 0x1FF;
+    if (x >= 256)
+      x -= 512;
+    if (x + boxW <= 0 || x >= 240)
+      continue;
+
+    int y = attr0 & 0xFF;
+    if (y >= 160)
+      y -= 256;
+    const int yStart = std::max(0, y);
+    const int yEnd = std::min(160, y + boxH);
+    if (yStart >= yEnd)
+      continue;
+
+    const uint8_t idx = static_cast<uint8_t>(i);
+    if (gfxMode == 2) {
+      for (int l = yStart; l < yEnd; ++l) {
+        LineOamList &row = outRows[l];
+        if (row.winCount < 128)
+          row.winIndices[row.winCount++] = idx;
+      }
+    } else {
+      const uint8_t semiFlag = (gfxMode == 1) ? 1u : 0u;
+      for (int l = yStart; l < yEnd; ++l) {
+        LineOamList &row = outRows[l];
+        if (row.count < 128)
+          row.indices[row.count++] = idx;
+        row.hasSemiObj |= semiFlag;
+      }
+    }
+  }
+}
+
+void PPU::updateOamRowTable() {
+  if (!bus->isOamDirty())
+    return;
+  buildOamRowTable(bus->getOAMPointer(), oamRows_);
+  bus->clearOamDirty();
+}
+
+void PPU::captureScanlineState(int line) {
+  if (line < 0 || line >= 160)
+    return;
+
+  ScanlineState &st = scanlines_[line];
+  const uint16_t dispcnt = bus->readIO16Direct(IO::DISPCNT);
+  st.dispcnt = dispcnt;
+  st.bldcnt = bus->readIO16Direct(IO::BLDCNT);
+  st.bldalpha = bus->readIO16Direct(IO::BLDALPHA);
+  st.bldy = bus->readIO16Direct(IO::BLDY);
+
+  if (dispcnt & 0xE000u) {
+    st.win0h = bus->readIO16Direct(IO::WIN0H);
+    st.win1h = bus->readIO16Direct(IO::WIN1H);
+    st.win0v = bus->readIO16Direct(IO::WIN0V);
+    st.win1v = bus->readIO16Direct(IO::WIN1V);
+    st.winin = bus->readIO16Direct(IO::WININ);
+    st.winout = bus->readIO16Direct(IO::WINOUT);
+  }
+
+  static constexpr uint16_t BGCNT_OFFS[4] = {IO::BG0CNT, IO::BG1CNT,
+                                             IO::BG2CNT, IO::BG3CNT};
+  static constexpr uint16_t BGHOFS_OFFS[4] = {IO::BG0HOFS, IO::BG1HOFS,
+                                              IO::BG2HOFS, IO::BG3HOFS};
+  static constexpr uint16_t BGVOFS_OFFS[4] = {IO::BG0VOFS, IO::BG1VOFS,
+                                              IO::BG2VOFS, IO::BG3VOFS};
+  for (int bg = 0; bg < 4; ++bg) {
+    st.bgcnt[bg] = bus->readIO16Direct(BGCNT_OFFS[bg]);
+    st.bghofs[bg] = bus->readIO16Direct(BGHOFS_OFFS[bg]) & 0x1FFu;
+    st.bgvofs[bg] = bus->readIO16Direct(BGVOFS_OFFS[bg]) & 0x1FFu;
+  }
+
+  const int mode = dispcnt & IO::DISPCNT_MODE_MASK;
+  if (mode == 1 || mode == 2) {
+    st.bg2pa = static_cast<int16_t>(bus->readIO16Direct(IO::BG2PA));
+    st.bg2pb = static_cast<int16_t>(bus->readIO16Direct(IO::BG2PB));
+    st.bg2pc = static_cast<int16_t>(bus->readIO16Direct(IO::BG2PC));
+    st.bg2pd = static_cast<int16_t>(bus->readIO16Direct(IO::BG2PD));
+    int32_t x2 = static_cast<int32_t>(bus->readIO32Direct(IO::BG2X_L));
+    int32_t y2 = static_cast<int32_t>(bus->readIO32Direct(IO::BG2Y_L));
+    st.bg2x = (x2 << 4) >> 4;
+    st.bg2y = (y2 << 4) >> 4;
+  }
+  if (mode == 2) {
+    st.bg3pa = static_cast<int16_t>(bus->readIO16Direct(IO::BG3PA));
+    st.bg3pb = static_cast<int16_t>(bus->readIO16Direct(IO::BG3PB));
+    st.bg3pc = static_cast<int16_t>(bus->readIO16Direct(IO::BG3PC));
+    st.bg3pd = static_cast<int16_t>(bus->readIO16Direct(IO::BG3PD));
+    int32_t x3 = static_cast<int32_t>(bus->readIO32Direct(IO::BG3X_L));
+    int32_t y3 = static_cast<int32_t>(bus->readIO32Direct(IO::BG3Y_L));
+    st.bg3x = (x3 << 4) >> 4;
+    st.bg3y = (y3 << 4) >> 4;
+  }
 }
 
 void PPU::ensureSourcePlanes(size_t pixelCount) {
@@ -496,33 +622,9 @@ void PPU::postProcessAndUpscale(const uint32_t *src240x160,
 }
 
 bool PPU::hasSemiTransparentObjOnLine(int line, uint16_t dispcnt) const {
-  if (!(dispcnt & IO::DISPCNT_OBJ_ENABLE))
+  if (!(dispcnt & IO::DISPCNT_OBJ_ENABLE) || line < 0 || line >= 160)
     return false;
-
-  const uint8_t *oam = bus->getOAMPointer();
-  for (int i = 0; i < 128; ++i) {
-    const int off = i * 8;
-    const uint16_t attr0 = Bus::load16LE(&oam[off]);
-    // gfxMode == 1 表示半透明 OBJ；objMode == 2 表示禁用隐藏
-    const int objMode = (attr0 >> 8) & 0x3;
-    const int gfxMode = (attr0 >> 10) & 0x3;
-    if (gfxMode != 1 || objMode == 2)
-      continue;
-    const int shape = (attr0 >> 14) & 0x3;
-    if (shape == 3)
-      continue;
-
-    const uint16_t attr1 = Bus::load16LE(&oam[off + 2]);
-    const int size = (attr1 >> 14) & 0x3;
-    const int rawHeight = kObjSizes[shape][size][1];
-    const int boxHeight = (objMode == 3) ? (rawHeight * 2) : rawHeight;
-    int y = attr0 & 0xFF;
-    if (y >= 160)
-      y -= 256;
-    if (line >= y && line < y + boxHeight)
-      return true;
-  }
-  return false;
+  return oamRows_[line].hasSemiObj != 0;
 }
 
 namespace {
@@ -584,24 +686,20 @@ void PPU::buildScanlineWindowMask(int line, uint16_t dispcnt,
   const uint8_t outCtrl = static_cast<uint8_t>(winout & 0x3Fu);
   std::memset(winMask, outCtrl, 240);
 
-  // 1. OBJ Window（优先级高于 WINOUT，低于 WIN1/WIN0）
+  // 1. OBJ Window（仅遍历本行活跃 OBJ Window 精灵，优先级高于 WINOUT）
   if ((dispcnt & 0x8000u) && (dispcnt & IO::DISPCNT_OBJ_ENABLE)) {
+    const LineOamList &rowOam = oamRows_[line];
     const uint8_t objWinCtrl = static_cast<uint8_t>((winout >> 8) & 0x3Fu);
     const uint8_t *oam = bus->getOAMPointer();
     const uint8_t *vram = bus->getVRAMPointer();
     const bool mapping1D = (dispcnt & IO::DISPCNT_OBJ_1D_MAP) != 0;
 
-    for (int i = 0; i < 128; ++i) {
+    for (uint16_t wIdx = 0; wIdx < rowOam.winCount; ++wIdx) {
+      const int i = rowOam.winIndices[wIdx];
       const int off = i * 8;
       const uint16_t attr0 = Bus::load16LE(&oam[off]);
       const int objMode = (attr0 >> 8) & 0x3;
-      const int gfxMode = (attr0 >> 10) & 0x3;
-      if (objMode == 2 || gfxMode != 2)
-        continue;
-
       const int shape = (attr0 >> 14) & 0x3;
-      if (shape == 3)
-        continue;
 
       const uint16_t attr1 = Bus::load16LE(&oam[off + 2]);
       const int size = (attr1 >> 14) & 0x3;
@@ -809,6 +907,7 @@ void PPU::renderScanline(int line, uint32_t *buffer) {
     return;
 
   updatePaletteCache();
+  updateOamRowTable();
 
   const uint16_t dispcnt = bus->readIO16Direct(IO::DISPCNT);
   const int mode = dispcnt & IO::DISPCNT_MODE_MASK;
@@ -1456,19 +1555,25 @@ void PPU::renderBackgroundLayerLayered(int line, LayeredScanline &ls,
 
 void PPU::renderSprites(int line, uint32_t *buffer, uint8_t *prioBuf,
                         uint16_t dispcnt) {
-  if (!(dispcnt & IO::DISPCNT_OBJ_ENABLE))
+  // 仅遍历本行预裁剪活跃 OAM 精灵列表
+  if (!(dispcnt & IO::DISPCNT_OBJ_ENABLE) || line < 0 || line >= 160)
+    return;
+
+  const LineOamList &rowOam = oamRows_[line];
+  if (rowOam.count == 0)
     return;
 
   const uint8_t *oam = bus->getOAMPointer();
   const uint8_t *vram = bus->getVRAMPointer();
   const bool mapping1D = (dispcnt & IO::DISPCNT_OBJ_1D_MAP) != 0;
 
-  for (int i = 0; i < 128; i++) {
+  for (uint16_t idx = 0; idx < rowOam.count; idx++) {
+    const int i = rowOam.indices[idx];
     int oamOffset = i * 8;
     uint16_t attr0 = Bus::load16LE(&oam[oamOffset]);
     int objMode = (attr0 >> 8) & 0x3;
     int gfxMode = (attr0 >> 10) & 0x3;
-    // objMode == 2 为隐藏精灵，gfxMode == 2 为 OBJ Window 隐形遮罩，gfxMode == 3 为禁用
+    // 防御性校验（行索引表已排除隐藏和遮罩精灵）
     if (objMode == 2 || gfxMode >= 2)
       continue;
 
@@ -1570,7 +1675,11 @@ void PPU::renderSprites(int line, uint32_t *buffer, uint8_t *prioBuf,
 void PPU::renderSpritesLayered(int line, LayeredScanline &ls, uint16_t dispcnt,
                                bool limitBgPriority, int maxBgPriority,
                                const uint8_t *winMask) {
-  if (!(dispcnt & IO::DISPCNT_OBJ_ENABLE))
+  if (!(dispcnt & IO::DISPCNT_OBJ_ENABLE) || line < 0 || line >= 160)
+    return;
+
+  const LineOamList &rowOam = oamRows_[line];
+  if (rowOam.count == 0)
     return;
 
   // 第一阶段：在局部 OBJ 行缓冲选出每列获胜的单个精灵，防止同层精灵互为 Bottom 导致错误自混合
@@ -1584,12 +1693,13 @@ void PPU::renderSpritesLayered(int line, LayeredScanline &ls, uint16_t dispcnt,
   const uint8_t *vram = bus->getVRAMPointer();
   const bool mapping1D = (dispcnt & IO::DISPCNT_OBJ_1D_MAP) != 0;
 
-  for (int i = 0; i < 128; i++) {
+  for (uint16_t idx = 0; idx < rowOam.count; idx++) {
+    const int i = rowOam.indices[idx];
     int oamOffset = i * 8;
     uint16_t attr0 = Bus::load16LE(&oam[oamOffset]);
     int objMode = (attr0 >> 8) & 0x3;
     int gfxMode = (attr0 >> 10) & 0x3;
-    // objMode == 2 为隐藏精灵，gfxMode == 2 为隐形 OBJ Window 遮罩，绝不绘制
+    // 防御性校验（行索引表已排除 objMode == 2 与 gfxMode >= 2）
     if (objMode == 2 || gfxMode >= 2)
       continue;
 

@@ -17,13 +17,21 @@ public:
     Lanczos3 = 2    // 6-tap Lanczos-3 柔和抗锯齿插值
   };
 
-  // 每条扫描线的硬件寄存器快照（支持 HBlank 逐行特效与批处理仿射网格生成）
-  struct ScanlineState {
+  // 每条扫描线的硬件寄存器快照（16 字节对齐 80B，支持 HBlank 逐行特效、Metal GPU PPU 与仿射批处理）
+  struct alignas(16) ScanlineState {
     uint16_t dispcnt = 0;
     uint16_t bldcnt = 0;
     uint16_t bldalpha = 0;
     uint16_t bldy = 0;
+    uint16_t win0h = 0;
+    uint16_t win1h = 0;
+    uint16_t win0v = 0;
+    uint16_t win1v = 0;
+    uint16_t winin = 0;
+    uint16_t winout = 0;
     uint16_t bgcnt[4] = {};
+    uint16_t pad0 = 0;
+    uint16_t pad1 = 0;
     uint16_t bghofs[4] = {};
     uint16_t bgvofs[4] = {};
     int16_t bg2pa = 0;
@@ -39,6 +47,18 @@ public:
     int32_t bg3x = 0;
     int32_t bg3y = 0;
   };
+  static_assert(sizeof(ScanlineState) == 80, "ScanlineState 必须为 80 字节");
+
+  // 每条扫描线的活跃 OAM 精灵预裁剪索引表（16 字节对齐 272B，供软件 PPU 与 Metal GPU 共用）
+  struct alignas(16) LineOamList {
+    uint16_t count = 0;          // 活跃可绘制精灵数 (gfxMode < 2, objMode != 2)
+    uint16_t winCount = 0;       // 活跃 OBJ Window 遮罩精灵数 (gfxMode == 2)
+    uint8_t hasSemiObj = 0;      // 本行是否存在半透明精灵 (gfxMode == 1)
+    uint8_t pad[11] = {};
+    uint8_t indices[128] = {};    // 按 OAM 0..127 递增排列的活跃绘制精灵索引
+    uint8_t winIndices[128] = {}; // 按 OAM 0..127 递增排列的 OBJ Window 精灵索引
+  };
+  static_assert(sizeof(LineOamList) == 272, "LineOamList 必须为 272 字节");
 
   // GBA LCD 物理屏幕色彩校准 3x3 矩阵（每行系数和严格为 1.0，保持白点与黑点无偏色）
   static constexpr float kGbaLcdColorMatrix[9] = {
@@ -54,8 +74,17 @@ public:
   // 渲染单条扫描线 (0-159)
   void renderScanline(int line, uint32_t *buffer);
 
+  // 仅捕获单条扫描线的完整 IO 寄存器快照（供纯 Metal GPU PPU 逐行特效使用）
+  void captureScanlineState(int line);
+
   // 获取已捕获的扫描线寄存器快照
   const ScanlineState &getScanlineState(int line) const;
+  const ScanlineState *getScanlineStatesPointer() const { return scanlines_; }
+
+  // 刷新与读取每行活跃 OAM 精灵预裁剪索引表（借助 Bus::oamDirty_ 按需重建）
+  void updateOamRowTable();
+  const LineOamList *getOamRowTablePointer() const { return oamRows_; }
+  static void buildOamRowTable(const uint8_t *oam, LineOamList outRows[160]);
 
   // 批量生成多行仿射背景采样纹理坐标（bgIndex 为 2 或 3）
   void generateAffineGridBatch(int bgIndex, int startLine, int lineCount,
@@ -112,8 +141,9 @@ private:
   alignas(64) uint32_t palCache32_[512];
   void updatePaletteCache();
 
-  // 每条扫描线寄存器状态快照
+  // 每条扫描线寄存器状态快照与活跃 OAM 行表
   ScanlineState scanlines_[160];
+  alignas(16) LineOamList oamRows_[160];
 
   // 行级仿射坐标生成复用缓冲
   alignas(64) int32_t affineTexX_[240];

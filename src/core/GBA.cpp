@@ -144,9 +144,13 @@ void GBA::stepFrame(uint32_t *buffer, size_t stride) {
     }
     syncAPU();
 
-    if (line < VISIBLE_LINES && buffer != nullptr) {
-      size_t pixelStride = stride / 4;
-      ppu->renderScanline(line, buffer + (line * pixelStride));
+    if (line < VISIBLE_LINES) {
+      if (buffer != nullptr) {
+        size_t pixelStride = stride / 4;
+        ppu->renderScanline(line, buffer + (line * pixelStride));
+      } else {
+        ppu->captureScanlineState(line);
+      }
     }
 
     // HBlank DMA
@@ -182,6 +186,9 @@ void GBA::stepFrame(uint32_t *buffer, size_t stride) {
         }
       }
     }
+  }
+  if (buffer == nullptr) {
+    ppu->updateOamRowTable();
   }
   // 帧末把本帧剩余高采样率样本刷新至多相 FIR 输出端
   syncAPU();

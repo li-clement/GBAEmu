@@ -17,9 +17,10 @@ PLATFORM_OBJS := $(PLATFORM_SRCS:$(SRC_DIR)/%.mm=$(BUILD_DIR)/%.o)
 TEST_OBJ := $(BUILD_DIR)/test/TestCPU.o
 BENCH_OBJ := $(BUILD_DIR)/test/BenchCore.o
 BENCH_ACCEL_OBJ := $(BUILD_DIR)/test/BenchAccel.o
+BENCH_REPORT_OBJ := $(BUILD_DIR)/test/BenchReport.o
 TARGET := $(BIN_DIR)/GBAEmu
 
-.PHONY: all check test bench bench-accel clean run directories
+.PHONY: all check test bench bench-accel bench-report clean run directories
 
 all: directories $(TARGET)
 
@@ -37,6 +38,10 @@ bench-accel: directories $(BUILD_DIR)/BenchAccel
 	@echo "Running Accel Benchmarks..."
 	@$(BUILD_DIR)/BenchAccel
 
+bench-report: directories $(BUILD_DIR)/BenchReport
+	@echo "Running Stage-4 Comprehensive Benchmark Report..."
+	@$(BUILD_DIR)/BenchReport
+
 $(BUILD_DIR)/TestCPU: $(TEST_OBJ) $(CORE_OBJS)
 	@echo "Linking TestCPU"
 	@$(CXX) $(CORE_CXXFLAGS) $(CORE_LDFLAGS) -o $@ $^
@@ -48,6 +53,10 @@ $(BUILD_DIR)/BenchCore: $(BENCH_OBJ) $(CORE_OBJS)
 $(BUILD_DIR)/BenchAccel: $(BENCH_ACCEL_OBJ) $(CORE_OBJS)
 	@echo "Linking BenchAccel"
 	@$(CXX) $(CORE_CXXFLAGS) $(CORE_LDFLAGS) -o $@ $^
+
+$(BUILD_DIR)/BenchReport: $(BENCH_REPORT_OBJ) $(CORE_OBJS)
+	@echo "Linking BenchReport"
+	@$(CXX) $(LDFLAGS) -framework Foundation -framework Metal -framework Accelerate -o $@ $^
 
 $(TARGET): $(CORE_OBJS) $(PLATFORM_OBJS)
 	@echo "Linking $@"
@@ -70,6 +79,11 @@ $(BUILD_DIR)/test/%.o: $(SRC_DIR)/test/%.cpp
 	@mkdir -p $(dir $@)
 	@echo "Compiling $<"
 	@$(CXX) $(CORE_CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/test/%.o: $(SRC_DIR)/test/%.mm
+	@mkdir -p $(dir $@)
+	@echo "Compiling $<"
+	@$(CXX) $(OBJCXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/platform/%.o: $(SRC_DIR)/platform/%.mm
 	@mkdir -p $(dir $@)

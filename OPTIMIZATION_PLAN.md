@@ -127,12 +127,12 @@ src/core/Accel/
 
 ---
 
-### 阶段 4：双渲染管线整合、正确性验证与微基准压测
+### 阶段 4：双渲染管线整合、正确性验证与微基准压测（已落地）
 
-1. **双管线协同与运行期切换**：
-   - **混合 AMX-PPU 管线**：扫描线前端 + 帧级 AMX 合成/色彩/超分 → 零拷贝 UMA `MTLBuffer`/`MTLTexture` 上屏，完整支持 HBlank 特效与 Alpha Blend。
-   - **优化后的 GPU Metal 管线**：引入 CPU 预构建的每行活跃 OAM 索引表传递给 Metal Compute Shader，配合修复后的 8bpp OBJ 与 CAS 锐化参数，大幅削减 GPU 线程冗余迭代。
-   - 菜单栏支持实时切换后端（`AMXDirect` / `Accelerate` / `NEON` / `MetalGPU`）并可展示帧耗时分布。
-2. **全维度校验与基准测试**：
-   - 对 `Scalar`、`NEON`、`Accelerate`、`AMXDirect` 四套实现执行逐像素/逐采样一致性回归测试（整数 bit-exact，浮点 `< 1e-4`）。
-   - 输出 `Baseline` vs `Phase 1 (CoreOpt)` vs `NEON` vs `Accelerate` vs `AMXDirect` 完整对比报告。
+1. **双管线协同与 Apple Silicon UMA 零拷贝升级**：
+   - **混合 AMX-PPU 管线（UMA 零拷贝三重直写）**：扫描线前端 + 帧级 AMX 合成/色彩/超分直接写入 `MTLResourceStorageModeShared` 三重对齐共享缓冲包装的 `MTLTexture`，彻底消除 `replaceRegion:` 拷贝（240 帧仅 `0.01 ms`，节省 `79.1 MB/s` @60FPS 带宽）。
+   - **优化后的 GPU Metal 管线**：在 `Bus` 增加 `oamDirty_` 脏标记并在 `PPU` 预构建 `LineOamList[160]` 每行活跃 OAM 索引表（软件 PPU 与 Metal GPU 共用），配合完整逐行 80B `ScanlineState[160]` 与双层 `BLDCNT/BLDALPHA/BLDY` 混合三重共享快照缓冲；实机验证将 OAM 遍历从 `128` 降至均值 **`3.20 / 128`**（裁剪 `97.5%`），与软件 PPU **`38,400 / 38,400`** 像素零误差一致，硬件 Compute 仅耗时 **`0.0311 ms`**。
+   - **菜单与 HUD 升级**：支持 5 后端热切换（`Auto` / `Accelerate` / `AMXDirect` / `NEON` / `MetalGPU`，`⌘1~⌘5`）及顶部详细帧耗时分布开关（`⌘D` 直观展示 `Core / Post / GPU / AMX / NEON` 毫秒分布）。
+2. **全维度校验与综合压测报告（`BenchReport.mm` / `make bench-report`）**：
+   - `TestCPU` 扩充至 **19 项单元测试**，验证 `Scalar` / `NEON` / `Accelerate` / `AMXDirect` / `Auto` 五后端在原生像素（0 差异）、LCD+3× 超分（最大通道差 `<= 1`）及 APU 64-tap FIR 音频（`<= 1 LSB`）上的端到端一致性。
+   - 完整 5 后端端到端（CPU + 分层/OAM行裁剪 PPU + LCD 3×3 + 3× 超分 + 64-tap FIR）120 帧实测对比：`Scalar 38.5 FPS` → `NEON 75.1 FPS (1.95×)` → `AMXDirect 179.8 FPS (4.67×)` → `Accelerate 365.8 FPS (9.50×)` → **`Auto(AMX+NEON) 368.9 FPS (9.59×)`**；2D 可分离卷积 3× 超分峰值 **`946.04 GFLOPS`**（`Accelerate AMX`）。

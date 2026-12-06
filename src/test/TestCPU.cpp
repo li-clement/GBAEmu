@@ -4,7 +4,9 @@
 #include "../core/Bus.h"
 #include "../core/CPU.h"
 #include "../core/GBA.h"
+#include "../core/IORegisters.h"
 #include "../core/PPU.h"
+#include "../core/SaveState.h"
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -1300,6 +1302,253 @@ void testPPUAffineObjAndWindows() {
             << std::endl;
 }
 
+void testOamRowTableAndScanlineCapture() {
+  std::cout << "Testing OAM Row Table & Per-Scanline Capture..." << std::endl;
+  expect(sizeof(PPU::ScanlineState) == 80,
+         "ScanlineState size must stay 80 bytes for Metal layout");
+  expect(sizeof(PPU::LineOamList) == 272,
+         "LineOamList size must stay 272 bytes for Metal layout");
+
+  auto bus = std::make_shared<Bus>();
+  PPU ppu(bus);
+
+  // 初始化全 128 OAM 为隐藏 (objMode = 2)
+  for (int i = 0; i < 128; ++i) {
+    bus->write16(0x07000000 + i * 8, 0x0200u);
+  }
+  // OAM[0]: 普通 8x8，(x=10, y=5) -> 行 [5, 13)
+  bus->write16(0x07000000, 0x0005u);
+  bus->write16(0x07000002, 10u);
+  // OAM[3]: Double-Size Affine 8x8，(x=20, y=10) -> box=16x16，行 [10, 26)
+  bus->write16(0x07000000 + 3 * 8, 0x030Au);
+  bus->write16(0x07000002 + 3 * 8, 20u);
+  // OAM[5]: Hidden (objMode=2) -> 不入表
+  bus->write16(0x07000000 + 5 * 8, 0x0205u);
+  bus->write16(0x07000002 + 5 * 8, 30u);
+  // OAM[7]: OBJ Window (gfxMode=2) 8x8，(x=40, y=5) -> winIndices
+  bus->write16(0x07000000 + 7 * 8, 0x0805u);
+  bus->write16(0x07000002 + 7 * 8, 40u);
+  // OAM[9]: 半透明 OBJ (gfxMode=1) 8x8，(x=50, y=12) -> hasSemiObj=1
+  bus->write16(0x07000000 + 9 * 8, 0x040Cu);
+  bus->write16(0x07000002 + 9 * 8, 50u);
+  // OAM[11]: 屏幕左外边缘 (x=-8, y=5) -> 完全不可见剔除
+  bus->write16(0x07000000 + 11 * 8, 0x0005u);
+  bus->write16(0x07000002 + 11 * 8, static_cast<uint16_t>((-8) & 0x1FF));
+  // OAM[12]: 跨顶部 y=-4 (252), x=-4 (508) 8x8 -> 覆盖行 [0, 4)
+  bus->write16(0x07000000 + 12 * 8, 0x00FCu);
+  bus->write16(0x07000002 + 12 * 8, static_cast<uint16_t>((-4) & 0x1FF));
+
+  expect(bus->isOamDirty(), "Writing OAM must set Bus::oamDirty_");
+  ppu.updateOamRowTable();
+  expect(!bus->isOamDirty(), "updateOamRowTable must clear Bus::oamDirty_");
+
+  const PPU::LineOamList *rows = ppu.getOamRowTablePointer();
+  expect(rows[0].count == 1 && rows[0].indices[0] == 12 && rows[0].winCount == 0,
+         "Line 0 must contain only wrapped OAM[12]");
+  expect(rows[5].count == 1 && rows[5].indices[0] == 0 &&
+             rows[5].winCount == 1 && rows[5].winIndices[0] == 7 &&
+             rows[5].hasSemiObj == 0,
+         "Line 5 must separate normal OBJ[0] and OBJWIN[7]");
+  expect(rows[12].count == 3 && rows[12].indices[0] == 0 &&
+             rows[12].indices[1] == 3 && rows[12].indices[2] == 9 &&
+             rows[12].hasSemiObj == 1,
+         "Line 12 must list OAM[0,3,9] in index order with hasSemiObj=1");
+  expect(rows[20].count == 1 && rows[20].indices[0] == 3 &&
+             rows[20].winCount == 0 && rows[20].hasSemiObj == 0,
+         "Line 20 must contain Double-Size Affine OAM[3]");
+
+  // 运行期动态修改 OAM 坐标后通过 renderScanline 自动刷新
+  for (int r = 0; r < 8; ++r)
+    bus->write32(0x06010020 + r * 4, 0x11111111u);
+  bus->write16(0x05000000, 0x0000u);
+  bus->write16(0x05000202, 0x001Fu); // Red
+  bus->write16(0x04000000, 0x1040u); // Mode 0 + OBJ + 1D
+  bus->write16(0x07000004, 0x0001u); // OAM[0] Tile #1
+  bus->write16(0x07000002, 100u);    // 将 OAM[0] 移到 x=100
+  expect(bus->isOamDirty(), "Moving OAM sprite must mark Bus::oamDirty_");
+
+  std::vector<uint32_t> scanbuf(240, 0);
+  ppu.renderScanline(6, scanbuf.data());
+  expect(!bus->isOamDirty(), "renderScanline must refresh dirty OAM row table");
+  expect(scanbuf[10] == 0xFF000000u && scanbuf[102] == 0xFF0000FFu,
+         "Moved OAM sprite must render at new X=100 position");
+
+  // 验证逐行完整 ScanlineState 捕获（包括窗口、混合、滚动与 28-bit 负仿射参考坐标）
+  bus->write16(0x04000000, 0xE142u); // Mode 2 + BG0/BG2 + OBJ + WIN0/1/OBJWIN
+  bus->write16(0x04000010, 0x0123u); // BG0HOFS
+  bus->write16(0x04000012, 0x0045u); // BG0VOFS
+  bus->write16(0x04000040, 0x1050u); // WIN0H
+  bus->write16(0x04000044, 0x0830u); // WIN0V
+  bus->write16(0x04000048, 0x3F1Fu); // WININ
+  bus->write16(0x0400004A, 0x2F0Fu); // WINOUT
+  bus->write16(0x04000050, 0x0F51u); // BLDCNT
+  bus->write16(0x04000052, 0x060Au); // BLDALPHA
+  bus->write16(0x04000054, 0x0007u); // BLDY
+  bus->write32(0x04000028, 0x0FFFFF00u); // 28-bit -256
+
+  ppu.captureScanlineState(42);
+  const PPU::ScanlineState &st = ppu.getScanlineState(42);
+  expect(st.dispcnt == 0xE142u && st.bghofs[0] == 0x0123u &&
+             st.bgvofs[0] == 0x0045u && st.win0h == 0x1050u &&
+             st.win0v == 0x0830u && st.winin == 0x3F1Fu &&
+             st.winout == 0x2F0Fu && st.bldcnt == 0x0F51u &&
+             st.bldalpha == 0x060Au && st.bldy == 0x0007u && st.bg2x == -256,
+         "captureScanlineState must record full per-scanline registers");
+
+  std::cout << "OAM Row Table & Per-Scanline Capture Passed!" << std::endl;
+}
+
+void testEndToEndAllBackendsConsistency() {
+  std::cout << "Testing End-to-End 5-Backend Pixel & Audio Consistency..."
+            << std::endl;
+  using namespace Core::Accel;
+
+  auto bus = std::make_shared<Bus>();
+  PPU ppu(bus);
+
+  // 准备 BG0 Tile #1 + 半透明 & 普通 OBJ + WIN0 + Alpha 混合全场景
+  bus->write16(0x05000000, 0x0000u); // Backdrop: Black
+  bus->write16(0x05000002, 0x7C00u); // BG pal 1: Blue
+  bus->write16(0x05000202, 0x001Fu); // OBJ pal 1: Red
+  bus->write16(0x05000204, 0x03E0u); // OBJ pal 2: Green
+  for (int r = 0; r < 8; ++r) {
+    bus->write32(0x06000020 + r * 4, 0x11111111u); // BG Tile #1
+    bus->write32(0x06010020 + r * 4, 0x11111111u); // OBJ Tile #1
+    bus->write32(0x06010040 + r * 4, 0x22222222u); // OBJ Tile #2
+  }
+  for (int i = 0; i < 32 * 32; ++i) {
+    bus->write16(0x06000000 + 16 * 2048 + i * 2, 0x0001u);
+  }
+  bus->write16(0x04000008, 0x1001u); // BG0CNT: SBB 16, prio 1
+  bus->write16(0x04000000, 0x3140u); // Mode 0 + BG0 + OBJ + WIN0 + 1D
+  bus->write16(0x04000040, 0x0078u); // WIN0H [0, 120)
+  bus->write16(0x04000044, 0x00A0u); // WIN0V [0, 160)
+  bus->write16(0x04000048, 0x003Fu); // WININ all + color effect
+  bus->write16(0x0400004A, 0x001Fu); // WINOUT disable color effect
+  bus->write16(0x04000050, 0x0151u); // BLDCNT: BG0+OBJ vs BG0, Alpha mode
+  bus->write16(0x04000052, 0x060Au); // EVA=10, EVB=6
+
+  for (int i = 0; i < 128; ++i)
+    bus->write16(0x07000000 + i * 8, 0x0200u);
+  // OAM[0]: 普通精灵 (x=10, y=10, 16x16)
+  bus->write16(0x07000000, 0x000Au);
+  bus->write16(0x07000002, 0x400Au);
+  bus->write16(0x07000004, 0x0001u);
+  // OAM[1]: 半透明 Affine Double-Size 精灵 (x=80, y=30)
+  bus->write16(0x07000008, 0x071Eu); // objMode=3, gfxMode=1 (semi)
+  bus->write16(0x0700000A, 0x0050u); // x=80
+  bus->write16(0x0700000C, 0x0002u); // Tile #2
+  bus->write16(0x07000006, 200);     // PA
+  bus->write16(0x0700000E, 60);      // PB
+  bus->write16(0x07000016, static_cast<uint16_t>(-60)); // PC
+  bus->write16(0x0700001E, 200);     // PD
+
+  const Backend testBackends[] = {Backend::Scalar, Backend::NEON,
+                                  Backend::Accelerate, Backend::AMXDirect,
+                                  Backend::Auto};
+  const PPU::UpscaleFilter filters[] = {PPU::UpscaleFilter::PixelSharp,
+                                        PPU::UpscaleFilter::LCDGrid,
+                                        PPU::UpscaleFilter::Lanczos3};
+
+  std::vector<uint32_t> refNative(240u * 160u);
+  std::vector<std::vector<uint32_t>> refUpscaled(
+      3, std::vector<uint32_t>(720u * 480u));
+  std::vector<uint32_t> curNative(240u * 160u);
+  std::vector<uint32_t> curUpscaled(720u * 480u);
+
+  for (Backend b : testBackends) {
+    if (!isBackendAvailable(b))
+      continue;
+    setActiveBackend(b);
+    for (int y = 0; y < 160; ++y) {
+      ppu.renderScanline(y, curNative.data() + static_cast<size_t>(y) * 240u);
+    }
+    if (b == Backend::Scalar) {
+      refNative = curNative;
+    } else {
+      int natDiff = 0;
+      for (size_t i = 0; i < curNative.size(); ++i) {
+        if (curNative[i] != refNative[i])
+          ++natDiff;
+      }
+      expect(natDiff == 0,
+             "240x160 PPU output must match Scalar bit-exactly across all backends");
+    }
+
+    for (size_t fi = 0; fi < 3; ++fi) {
+      ppu.postProcessAndUpscale(curNative.data(), 240, curUpscaled.data(), 720,
+                                480, 720, true, filters[fi]);
+      if (b == Backend::Scalar) {
+        refUpscaled[fi] = curUpscaled;
+      } else {
+        int maxChanDiff = 0;
+        for (size_t i = 0; i < curUpscaled.size(); ++i) {
+          uint32_t a = curUpscaled[i];
+          uint32_t c = refUpscaled[fi][i];
+          for (int shift : {0, 8, 16}) {
+            int da = static_cast<int>((a >> shift) & 0xFFu);
+            int dc = static_cast<int>((c >> shift) & 0xFFu);
+            maxChanDiff = std::max(maxChanDiff, std::abs(da - dc));
+          }
+        }
+        expect(maxChanDiff <= 1,
+               "720x480 LCD+Upscale output must match Scalar within 1 LSB across all backends");
+      }
+    }
+  }
+
+  // APU 5 后端一致性校验：从完全相同的序列化状态步进并 flushFrame
+  constexpr uint32_t ioBase = 0x04000000u;
+  APU baseApu;
+  baseApu.reset();
+  baseApu.write16(ioBase + 0x084, 0x0080u); // SOUNDCNT_X Master Enable
+  baseApu.write16(ioBase + 0x080, 0xFF77u); // SOUNDCNT_L PSG L+R Max
+  baseApu.write16(ioBase + 0x082, 0x0B0Eu); // SOUNDCNT_H PSG 100% + DS A(Timer0)/B(Timer0)
+  baseApu.write16(ioBase + 0x062, 0xF080u); // Square 1 Env+Duty
+  baseApu.write16(ioBase + 0x064, 0x8400u); // Square 1 Trigger
+  baseApu.write16(ioBase + 0x078, 0xF024u); // Noise Env
+  baseApu.write16(ioBase + 0x07C, 0x8024u); // Noise Trigger
+  for (int i = 0; i < 4; ++i) {
+    baseApu.write32(ioBase + 0x0A0, 0x20E040C0u);
+    baseApu.write32(ioBase + 0x0A4, 0xC040E020u);
+  }
+  baseApu.onTimerOverflow(0);
+  StateWriter sw(4096);
+  baseApu.serialize(sw);
+
+  std::vector<int16_t> refAudio;
+  for (Backend b : testBackends) {
+    if (!isBackendAvailable(b))
+      continue;
+    setActiveBackend(b);
+    APU curApu;
+    StateReader sr(sw.buffer().data(), sw.buffer().size());
+    expect(curApu.deserialize(sr), "APU snapshot deserialize must succeed");
+    curApu.step(280896);
+    curApu.flushFrame();
+    const auto &buf = curApu.getBuffer();
+    expect(!buf.empty(), "APU consistency run must emit samples");
+    if (b == Backend::Scalar) {
+      refAudio = buf;
+    } else {
+      expect(buf.size() == refAudio.size(),
+             "APU sample count must match across all backends");
+      int maxSampleDiff = 0;
+      size_t n = std::min(buf.size(), refAudio.size());
+      for (size_t i = 0; i < n; ++i) {
+        maxSampleDiff = std::max(
+            maxSampleDiff, std::abs(static_cast<int>(buf[i]) - refAudio[i]));
+      }
+      expect(maxSampleDiff <= 1,
+             "APU 64-tap FIR output must match Scalar within 1 LSB across all backends");
+    }
+  }
+
+  setActiveBackend(getDefaultBackend());
+  std::cout << "End-to-End 5-Backend Pixel & Audio Consistency Passed!"
+            << std::endl;
+}
+
 int main() {
   testARMDataProcessing();
   testThumbDataProcessing();
@@ -1318,6 +1567,8 @@ int main() {
   testAPUAntiAliasingAndContinuity();
   testSaveAndLoadState();
   testPPUAffineObjAndWindows();
+  testOamRowTableAndScanlineCapture();
+  testEndToEndAllBackendsConsistency();
   if (failures != 0) {
     std::cerr << failures << " test assertion(s) failed" << std::endl;
     return 1;
